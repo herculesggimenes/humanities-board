@@ -71,7 +71,7 @@ export async function POST(request) {
       "if redis.call('SET',KEYS[1],'1','NX','EX',600) then return 1 else return 0 end");
     if (fresh !== 1) return denied();
     const saved = await guarded(sessionKey(sid),
-      "redis.call('SET',KEYS[1],ARGV[1],'EX',math.min(ARGV[2]+0,redis.call('TTL',KEYS[2]))); return 1",
+      "local ms = ARGV[2]*1000; if ttl > 0 then ms = math.min(ms,ttl) end; redis.call('SET',KEYS[1],ARGV[1],'PX',ms); return 1",
       id, seconds);
     if (saved !== 1) return denied();
     const response = new NextResponse(null, { status: 204, headers });

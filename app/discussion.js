@@ -55,15 +55,18 @@ export function writable() {
     /^[a-z0-9.-]+\/[a-zA-Z0-9._-]+$/.test(process.env.AI_GATEWAY_MODEL ?? "");
 }
 
-// Each operation checks the same expiring operator permit on the Redis primary.
+// Only the restricted human pilot accepts an explicit, non-expiring deployment permit.
 // The application has no route to create, renew or retarget it.
 export async function guarded(key, script, ...args) {
   if (!connected()) throw new Error("Storage unavailable");
   const target = process.env.VERCEL_DEPLOYMENT_ID + ":" + process.env.VERCEL_GIT_COMMIT_SHA;
   const guard = [
-    "if redis.call('GET',KEYS[2]) ~= ARGV[#ARGV] or redis.call('PTTL',KEYS[2]) <= 0 then",
-    "  return redis.error_reply('closed')",
-    "end",
+    "local value, ttl = redis.call('GET',KEYS[2]), redis.call('PTTL',KEYS[2])",
+    "local allowed = value == ARGV[#ARGV] and ttl > 0",
+    pilotApproved && publishing
+      ? "allowed = allowed or (ttl == -1 and value == 'continuous:' .. ARGV[#ARGV])"
+      : "",
+    "if not allowed then return redis.error_reply('closed') end",
   ].join("\n");
   const command = ["EVAL", guard + "\n" + script, 2, key, permit, ...args, target];
   const response = await fetch(process.env.KV_REST_API_URL, {
