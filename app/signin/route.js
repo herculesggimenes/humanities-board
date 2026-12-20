@@ -1,0 +1,82 @@
+import { createHash, randomBytes } from "node:crypto";
+import { createRemoteJWKSet, jwtVerify } from "jose";
+import { NextResponse } from "next/server";
+import { origin, sessionKey } from "../visitor";
+import { guarded, permitted, writable, syntheticApproved, testHuman } from "../discussion";
+
+const keys = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
+const headers = { "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer" };
+const denied = () => new Response("Sign-in unavailable", { status: 403, headers });
+const random = () => randomBytes(32).toString("hex");
+const hash = value => createHash("sha256").update(value).digest("hex");
+const cookie = { httpOnly: true, secure: true, sameSite: "strict", path: "/" };
+const client = process.env.GOOGLE_CLIENT_ID;
+async function ready(request) {
+  return request.url === origin + "/signin" && writable() &&
+    /^[A-Za-z0-9-]+\.apps\.googleusercontent\.com$/.test(client ?? "") && await permitted();
+}
+
+// Google Identity Services runs only on the login page, never in the Inspector.
+export async function GET(request) {
+  try {
+    if (!await ready(request)) return denied();
+    const nonce = random();
+    const script = random();
+    const response = new NextResponse(`<!doctype html><html lang="en"><meta charset="utf-8">
+<title>Sign in · Humanities Board</title><h1>Humanities Board</h1>
+<p>Use Google to participate. Posts and replies are screened by an AI judge. Do not include personal information.</p>
+<p>Each published message shows your approximate network country to Board readers. A VPN can change it. This does not indicate nationality.</p>
+<div id="button"></div><p id="status"></p>
+<script nonce="${script}" src="https://accounts.google.com/gsi/client"></script>
+<script nonce="${script}">
+google.accounts.id.initialize({client_id:"${client}",nonce:"${nonce}",callback:async ({credential})=>{
+  try {
+    const result=await fetch("/signin",{method:"POST",redirect:"error",
+      headers:{"Content-Type":"application/json"},body:JSON.stringify({credential})});
+    if(result.status===204) return location.replace("/board/activity");
+  } catch {}
+  document.getElementById("status").textContent="Sign-in failed.";
+}});
+google.accounts.id.renderButton(document.getElementById("button"),{type:"standard"});
+</script></html>`, { headers: { ...headers, "Content-Type": "text/html; charset=utf-8",
+      "Cross-Origin-Opener-Policy": "same-origin-allow-popups",
+      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${script}' https://accounts.google.com/gsi/; frame-src https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/; style-src https://accounts.google.com/gsi/; frame-ancestors 'none'; base-uri 'none'`,
+    } });
+    response.cookies.set("__Host-login", nonce, { ...cookie, maxAge: 300 });
+    return response;
+  } catch { return denied(); }
+}
+
+export async function POST(request) {
+  try {
+    if (request.headers.get("origin") !== origin || request.headers.get("sec-fetch-site") !== "same-origin" ||
+        request.headers.get("content-type") !== "application/json" || !await ready(request)) return denied();
+    const nonce = request.cookies.get("__Host-login")?.value;
+    const { credential } = await request.json();
+    if (!/^[a-f0-9]{64}$/.test(nonce ?? "") || typeof credential !== "string" ||
+        credential.length > 8192) return denied();
+    const { payload } = await jwtVerify(credential, keys, {
+      algorithms: ["RS256"], issuer: ["accounts.google.com", "https://accounts.google.com"],
+      audience: client, maxTokenAge: "5m", requiredClaims: ["exp", "sub", "nonce"],
+    });
+    if (payload.nonce !== nonce || payload.aud !== client || (payload.azp && payload.azp !== client) ||
+        typeof payload.sub !== "string" || !payload.sub || payload.email_verified !== true) return denied();
+    // Only a verified Google-hosted mailbox can be the synthetic human.
+    if (syntheticApproved && payload.email !== testHuman) return denied();
+    const sid = random();
+    const id = hash(origin + ":google:" + payload.sub);
+    const seconds = Math.min(900, payload.exp - Math.floor(Date.now() / 1000));
+    if (!Number.isSafeInteger(seconds) || seconds < 1) return denied();
+    const fresh = await guarded("{humanities}:login:" + hash(nonce),
+      "if redis.call('SET',KEYS[1],'1','NX','EX',600) then return 1 else return 0 end");
+    if (fresh !== 1) return denied();
+    const saved = await guarded(sessionKey(sid),
+      "redis.call('SET',KEYS[1],ARGV[1],'EX',math.min(ARGV[2]+0,redis.call('TTL',KEYS[2]))); return 1",
+      id, seconds);
+    if (saved !== 1) return denied();
+    const response = new NextResponse(null, { status: 204, headers });
+    response.cookies.set("__Host-login", "", { ...cookie, maxAge: 0 });
+    response.cookies.set("__Host-board", sid, { ...cookie, maxAge: seconds });
+    return response;
+  } catch { return denied(); }
+}

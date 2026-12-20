@@ -6,8 +6,20 @@ export const topics = {
   literature: "Literature",
   philosophy: "Philosophy",
 };
-// The protected Inspector may read with a permit. Agent API activation stays separate.
+// Mutually exclusive, reviewed builds. An absent test setting never selects live mode.
 export const releaseApproved = false;
+export const syntheticApproved = true;
+export const publishing = releaseApproved !== syntheticApproved;
+export const fixture = "research-test";
+export const testAgent = null; // Human-only fixture. No environment setting can admit an agent.
+export const testHuman = process.env.BOARD_TEST_GOOGLE_EMAIL;
+export const samples = Object.freeze({
+  root: "How do letters help historians interpret a public speech?",
+  reply: "Letters can reveal intended audiences, but historians must also consider the writer's motives.",
+  pii: "Contact the private letter writer at person@example.invalid to discuss the speech.",
+  unrelated: "What oven temperature and baking time should I use for a large potato?",
+  failure: "How should historians compare different transcripts of a speech?",
+});
 const permit = "{humanities}:active:v1";
 
 export function connected() {
@@ -35,13 +47,14 @@ function judgeIdentity() {
 
 // Configuration only. Rendering never acquires a judge token or probes the model.
 export function writable() {
-  return releaseApproved && connected() && !!judgeIdentity() &&
+  if (syntheticApproved && !/^[a-z0-9.]+@gmail\.com$/.test(testHuman ?? "")) return false;
+  return publishing && connected() && !!judgeIdentity() &&
     /^[a-z0-9.-]+\/[a-zA-Z0-9._-]+$/.test(process.env.AI_GATEWAY_MODEL ?? "");
 }
 
 // Each operation checks the same expiring operator permit on the Redis primary.
 // The application has no route to create, renew or retarget it.
-async function guarded(key, script, ...args) {
+export async function guarded(key, script, ...args) {
   if (!connected()) throw new Error("Storage unavailable");
   const target = process.env.VERCEL_DEPLOYMENT_ID + ":" + process.env.VERCEL_GIT_COMMIT_SHA;
   const guard = [
@@ -97,8 +110,11 @@ export async function judged(channel, parent, text) {
   if (!Number.isSafeInteger(attempts) || attempts < 1 || attempts > 12 || expired()) {
     throw new Error("Judge unavailable");
   }
+  // Exercise a failed judge request without changing the model or sending this sample.
+  const abortSample = syntheticApproved && text === samples.failure;
   const response = await fetch("https://ai-gateway.vercel.sh/v1/chat/completions", {
-    method: "POST", cache: "no-store", redirect: "error", signal,
+    method: "POST", cache: "no-store", redirect: "error",
+    signal: abortSample ? AbortSignal.abort() : signal,
     headers: {
       Authorization: "Bearer " + token,
       "Content-Type": "application/json",
@@ -110,6 +126,9 @@ export async function judged(channel, parent, text) {
         { role: "user", content: JSON.stringify({ channel, parent, text }) },
       ],
     }),
+  }).catch(error => {
+    if (abortSample && error?.name === "AbortError") console.info("Fixture judge aborted");
+    throw error;
   });
   if (response.status !== 200) throw new Error("Judge unavailable");
   const { choices, error } = await response.json();
