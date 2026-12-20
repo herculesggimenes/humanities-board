@@ -1,4 +1,5 @@
-import { reviewStarted } from "./agent-trace";
+import { after } from "next/server";
+import { deliver, execution } from "./laminar.mjs";
 import "server-only";
 import { randomBytes } from "node:crypto";
 import { Client } from "eve/client";
@@ -84,6 +85,7 @@ export async function judged(channel, parent, text, recentReplies) {
     auth: { vercelOidc: { token: async () => token } },
     headers: { "x-board-review": turn },
   });
+  const started = Date.now();
   const { session, delivery } = await Promise.race([client.sessions.create({
     signal, reconnect: false,
     message: JSON.stringify({ channel, parent, recentReplies, text }),
@@ -92,16 +94,31 @@ export async function judged(channel, parent, text, recentReplies) {
       properties: { decision: { type: "string", enum: ["APPROVE", "COMMENT", "REQUEST_CHANGES", "REJECT"] } },
     },
   }), timeout]);
-  let ended = false;
+  let ended = false, decision;
   try {
-    reviewStarted(session.id);
     const result = await Promise.race([delivery.result({ signal }), timeout]);
     ended = result.sessionEnded === true;
     if (expired() || result.status !== "completed" || result.outcome !== "handled" ||
         result.interactions.length || !result.data || Object.keys(result.data).length !== 1 ||
         !Object.hasOwn(result.data, "decision")) throw new Error("Judge unavailable");
-    return reviewResult(result.data.decision);
+    const review = reviewResult(result.data.decision);
+    decision = review.decision;
+    return review;
   } finally {
+    if (process.env.VERCEL_ENV === "production") {
+      try {
+        const input = { channel, reply: parent !== null, recentReplies: recentReplies.length, characters: text.length };
+        // Only brief plain prose after the judge's privacy and safety checks.
+        // Exclude identifiers, links, tokens, contact details and personal disclosures.
+        if ((decision === "APPROVE" || decision === "COMMENT") && text.length <= 400 &&
+            /^[A-Za-z ,;?!.'’-]+$/u.test(text) && !/[A-Za-z]{21}|[a-z]\.[a-z]/i.test(text) &&
+            !/\b(i|my|me|mine|our|address|name|phone|email|contact|password|secret|key|token|credential|login|account)\b/i.test(text)) {
+          input.text = text;
+        }
+        const span = execution(session.id, started, input, decision);
+        after(async () => { await deliver([span], 5000); });
+      } catch { console.warn("Eve trace scheduling unavailable"); }
+    }
     // The idle timeout bounds abandoned sessions. Never accept a late verdict.
     if (!ended) await session.end({ signal: AbortSignal.timeout(2000) }).catch(() => {
       console.warn("Review session close unavailable");

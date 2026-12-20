@@ -1,10 +1,11 @@
 import { otelIntegration, type SpanExporter } from "eve/instrumentation/otel";
-import { deliver, reviewRef } from "../../app/laminar.mjs";
+import { deliver, field, reviewRef } from "../../app/laminar.mjs";
 
 // Reconstruct the wire object. Never serialize a ReadableSpan or provider metadata.
 type Span = {
   spanContext(): { traceId: string; spanId: string };
   parentSpanContext?: { spanId: string };
+  parentSpanId?: string;
   name: string;
   attributes: Record<string, unknown>;
   startTime: [number, number];
@@ -43,23 +44,38 @@ function diagnostic(key: string, value: unknown) {
 
 function metadata(value: unknown) {
   const span = value as Span;
-  const { traceId, spanId } = span.spanContext();
-  const parentSpanId = span.parentSpanContext?.spanId;
-  if (!/^[a-f0-9]{32}$/.test(traceId) || !/^[a-f0-9]{16}$/.test(spanId) ||
-      (parentSpanId !== undefined && !/^[a-f0-9]{16}$/.test(parentSpanId))) throw new Error();
   const operation = span.name.startsWith("chat ") ? "model" :
-    span.name.startsWith("invoke_agent ") ? "turn" :
+    /^invoke_agent(?: |$)/.test(span.name) ? "turn" :
     span.name.startsWith("decision ") ? "decision" :
-    span.name === "agent.step" ? "step" : "operation";
-  const attributes = [];
+    span.name.startsWith("execute_tool ") ? "tool" :
+    span.name === "agent.step" ? "step" : null;
+  // Eve sets agent.run.id to the session ID on each execution span.
+  // The export policy below has already replaced it with reviewRef.
+  const traceId = span.attributes["agent.run.id"];
+  if (!operation || typeof traceId !== "string" || !/^[a-f0-9]{32}$/.test(traceId)) return null;
+  const { spanId } = span.spanContext();
+  const parentSpanId = operation === "turn" ? traceId.slice(0, 16) :
+    span.parentSpanContext?.spanId ?? span.parentSpanId;
+  if (!/^[a-f0-9]{16}$/.test(spanId) || !parentSpanId || !/^[a-f0-9]{16}$/.test(parentSpanId)) return null;
+  const model = operation === "model";
+  const attributes: unknown[] = [field("lmnr.span.type", model ? "LLM" : "DEFAULT")];
+  const input: Record<string, unknown> = { operation };
+  const output: Record<string, unknown> = { status: span.status.code === 2 ? "error" : "ended" };
   for (const [key, raw] of Object.entries(span.attributes)) {
-    if (key === "agent.run.id" && typeof raw === "string" && /^[a-f0-9]{32}$/.test(raw))
-      attributes.push({ key: "board.review.ref", value: { stringValue: raw } });
-    const field = diagnostic(key, raw);
-    if (field) attributes.push(field);
+    const item = diagnostic(key, raw);
+    if (!item) continue;
+    if (key === "gen_ai.request.model") input.model = raw;
+    else if (key === "gen_ai.response.finish_reasons") output.finish = raw;
+    else if (counts.has(key) || costs.has(key)) output[key] = raw;
+    if (!model && key.startsWith("gen_ai.usage.")) continue;
+    if (key === "gen_ai.provider.name") attributes.push(field("gen_ai.system", raw));
+    if (key === "gen_ai.usage.cache_read.input_tokens") item.key = "gen_ai.usage.cache_read_input_tokens";
+    if (key === "gen_ai.usage.cache_write.input_tokens") item.key = "gen_ai.usage.cache_creation_input_tokens";
+    attributes.push(item);
   }
+  attributes.push(field("lmnr.span.input", input), field("lmnr.span.output", output));
   return {
-    name: "board.eve." + operation, kind: 1, traceId, spanId, parentSpanId, attributes,
+    name: "eve." + operation, kind: model ? 3 : 1, traceId, spanId, parentSpanId, attributes,
     startTimeUnixNano: nanos(span.startTime), endTimeUnixNano: nanos(span.endTime),
     status: { code: span.status.code === 2 ? 2 : span.status.code === 1 ? 1 : 0 },
   };
@@ -68,7 +84,10 @@ function metadata(value: unknown) {
 const exporter: SpanExporter = {
   export(spans, done) {
     if (process.env.VERCEL_ENV !== "production") return done({ code: 0 });
-    void Promise.resolve().then(() => deliver(spans.map(metadata), 5000))
+    void Promise.resolve().then(() => {
+      const execution = spans.map(metadata).filter(Boolean);
+      return execution.length === 0 || deliver(execution, 5000);
+    })
       .then(ok => done({ code: ok ? 0 : 1 }), () => {
         console.warn("Laminar span projection unavailable");
         done({ code: 1 });

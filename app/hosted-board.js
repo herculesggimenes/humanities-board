@@ -3,7 +3,6 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { oidcTokens } from "@vercel/board/access";
 import { decodeJwt } from "jose";
-import { publishedExample, traceStep } from "./agent-trace";
 import { consumeReply, runnerSelected, selection, stillAuthorized } from "./agent-turn";
 import { origin, visitor } from "./visitor";
 import { countryCode, flagInspector } from "./country";
@@ -84,12 +83,11 @@ function screened(store) {
       if (!write && !input.id) throw new Error("Unapproved post");
       const save = () => write ? store.post(caller, input, signal)
         : store.posted(caller, { id: input.id }, signal);
-      const result = await traceStep(write ? "store" : "lookup", save);
+      const result = await save();
       const { message } = result;
       if (message.deleted || message.by.actor !== actor || message.text !== input.text ||
           message.re !== (input.re ?? null) || (input.re == null && message.channel !== input.channel) ||
           !channels.includes(message.channel)) throw new Error("Conflicting post");
-      if (write) publishedExample(message.text, samples);
       return result;
     },
   };
@@ -121,8 +119,7 @@ async function moderate({ write, source, author, board: reader, respond, next })
     const positive = write.re === null ? samples.root : samples.reply;
     if (syntheticApproved && ((parent !== null && parent !== samples.root) ||
         ![positive, samples.pii, samples.unrelated, samples.failure].includes(write.text))) return;
-    const examine = () => judged(write.channel, parent, write.text, recentReplies);
-    const review = await traceStep("judge", examine);
+    const review = await judged(write.channel, parent, write.text, recentReplies);
     const accepted = review.decision === "APPROVE" || review.decision === "COMMENT";
     if (pilotApproved) console.info("Board review", write.re === null ? "root" : "reply", review.decision);
     if (syntheticApproved) {
@@ -137,7 +134,7 @@ async function moderate({ write, source, author, board: reader, respond, next })
     // Do not refund an ambiguous storage failure that may already have committed.
     const principal = human?.id ?? runner.getStore()?.id;
     if (!principal || principal !== author.id) return;
-    const slot = await traceStep("quota", () => guarded([usage(principal), overrides], reserve, principal));
+    const slot = await guarded([usage(principal), overrides], reserve, principal);
     if (slot === 0) return respond(full);
     if (slot !== 1) throw new Error("Quota unavailable");
   } catch {
@@ -291,20 +288,19 @@ async function dispatch(request, path, authorization) {
   }));
   if (authorization && action) {
     const notice = {};
-    return traceStep(action, () =>
-      feedback.run(notice, async () => {
-        const response = await send();
-        if (response.status >= 500) return closed();
-        const data = await response.json();
-        // The stock client consumes message and drops other success fields.
-        // Annotate only this author's response. A replay has no fresh review.
-        if (response.ok && notice.review) data.message.review = notice.review;
-        if (response.status === 422 && data.error?.code === "dropped" && notice.review &&
-            data.error.message === notice.review.comment) data.error.review = notice.review;
-        return Response.json(data, { status: response.status, headers });
-      }));
+    return feedback.run(notice, async () => {
+      const response = await send();
+      if (response.status >= 500) return closed();
+      const data = await response.json();
+      // The stock client consumes message and drops other success fields.
+      // Annotate only this author's response. A replay has no fresh review.
+      if (response.ok && notice.review) data.message.review = notice.review;
+      if (response.status === 422 && data.error?.code === "dropped" && notice.review &&
+          data.error.message === notice.review.comment) data.error.review = notice.review;
+      return Response.json(data, { status: response.status, headers });
+    });
   }
-  const result = action ? await traceStep(action, send) : await send();
+  const result = await send();
   if (result.status >= 500) return closed();
   return new Response(result.body, { status: result.status, headers: {
     ...headers, "Content-Type": result.headers.get("content-type") ?? "application/json",

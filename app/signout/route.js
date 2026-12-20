@@ -1,9 +1,8 @@
 import { NextResponse } from "next/server";
 import { guarded } from "../discussion";
 import { origin, sessionKey } from "../visitor";
-import { traced } from "../agent-trace";
 
-export const POST = traced("auth.signout", async request => {
+export const POST = async request => {
   const headers = { "Cache-Control": "private, no-store" };
   if (request.url !== origin + "/signout" || request.headers.get("origin") !== origin ||
       request.headers.get("sec-fetch-site") !== "same-origin" ||
@@ -23,4 +22,4 @@ export const POST = traced("auth.signout", async request => {
     result.cookies.set(name, "", { path: "/", httpOnly: true, secure: true, sameSite: "strict", maxAge: 0 });
   }
   return result;
-});
+};

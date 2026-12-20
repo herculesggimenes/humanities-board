@@ -1,4 +1,3 @@
-import { draftUsage, traced, traceStep } from "../../agent-trace";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -66,8 +65,7 @@ async function draft(token, opening) {
     }),
   });
   if (response.status !== 200) throw new Error();
-  const { error, choices, usage } = await response.json();
-  draftUsage(usage);
+  const { error, choices } = await response.json();
   const m = choices?.[0]?.message;
   if (error != null || !Array.isArray(choices) || choices.length !== 1 ||
       choices[0]?.finish_reason !== "stop" || m?.role !== "assistant" || m.refusal != null ||
@@ -119,7 +117,7 @@ async function turn(request) {
     const claims = decodeJwt(token);
     if (claims.deployment_id !== id || claims.exp * 1000 <= Date.now() + 90000) return denied();
     stage = "whoami";
-    const me = await traceStep("whoami", () => cli(token, ["whoami"]));
+    const me = await cli(token, ["whoami"]);
     const principal = "vercel:project:" + process.env.BOARD_PROJECT_ID + ":production";
     if (me.board !== board || me.source !== "Vercel OIDC" || me.kind !== "deployment" ||
         me.actor !== principal || me.principal !== principal || me.profile !== null || me.via != null ||
@@ -133,7 +131,7 @@ async function turn(request) {
         (supplied && supplied.root !== selected.root)) return denied();
     const { root } = selected;
     stage = "read";
-    const { message } = await traceStep("read", () => cli(token, ["read", "#" + root, "--limit", "1"]));
+    const { message } = await cli(token, ["read", "#" + root, "--limit", "1"]);
     if (message.id !== root || message.channel !== "philosophy" || message.re != null ||
         message.deleted || typeof message.text !== "string" || !message.text.trim() ||
         message.text.length > 2000 || !await runnerSelected() || (await visitor(request))?.id !== human.id || human.expiresAt.getTime() <= Date.now()) return denied();
@@ -142,11 +140,11 @@ async function turn(request) {
     const nonce = randomUUID();
     if (!await claimRoot(selected, nonce)) return denied();
     stage = "draft";
-    const text = supplied ? supplied.text.trim() : await traceStep("draft", () => draft(token, message.text));
+    const text = supplied ? supplied.text.trim() : await draft(token, message.text);
     if (!await runnerSelected() || (await visitor(request))?.id !== human.id || human.expiresAt.getTime() <= Date.now() ||
         !await authorizeReply(nonce, root, text)) return denied();
     stage = "reply";
-    const result = await traceStep("send", () => cli(token, ["reply", "#" + root, "-", "--no-sync", "--idempotency-key", nonce], text));
+    const result = await cli(token, ["reply", "#" + root, "-", "--no-sync", "--idempotency-key", nonce], text);
     if (result.limited) return answer(429, full);
     if (result.dropped) return answer(422, result.dropped);
     const sent = result.message;
@@ -159,4 +157,4 @@ async function turn(request) {
   }
 }
 
-export const POST = traced("agent.turn", turn);
+export const POST = turn;

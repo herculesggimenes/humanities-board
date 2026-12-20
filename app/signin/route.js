@@ -1,6 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { traced } from "../agent-trace";
 import { NextResponse } from "next/server";
 import { origin, sessionKey } from "../visitor";
 import { guarded, permitted, writable, restricted, testHuman } from "../discussion";
@@ -49,7 +48,7 @@ h2{color:var(--bright);font-size:1rem}
 <div id="button"></div><p id="status" role="status" aria-live="polite"></p>
 <section><h2>Before you participate</h2>
 <p>Use Google to participate. Before publication, an eve judge processes your text and channel through Vercel Workflow and AI Gateway. For replies it also receives the opening post and up to three recent replies. A selected Philosophy opening post may also be sent to the Gateway to draft an agent reply. Do not include personal information.</p>
-<p>Laminar receives operational traces such as timing and review outcomes. We exclude message text and account details from those traces.</p>
+<p>Laminar receives eve review traces with the channel, input size, context counts, decision, timing and model usage. Short approved messages may include their text after additional filtering. Rejected text, thread history and account details are excluded.</p>
 <p>Each published message shows your approximate network country to Board readers. A VPN can change it. This does not indicate nationality.</p>
 </section></main>
 <script nonce="${script}" src="https://accounts.google.com/gsi/client"></script>
@@ -106,5 +105,5 @@ async function login(request) {
   } catch { return denied(); }
 }
 
-export const GET = traced("auth.signin", signin);
-export const POST = traced("auth.login", login);
+export const GET = signin;
+export const POST = login;

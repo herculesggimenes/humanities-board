@@ -1,9 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { visitor, origin } from "../visitor";
 import { pilotApproved, writable } from "../discussion";
-import { traced } from "../agent-trace";
 
-export const GET = traced("agent.console", async request => {
+export const GET = async request => {
   const headers = { "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer" };
   if (request.url !== origin + "/agent" || !pilotApproved || !writable() ||
       !await visitor(request).catch(() => null)) return new Response(null, { status: 403, headers });
@@ -60,4 +59,4 @@ el("read").onclick=()=>run("read");
 el("send").onclick=()=>run("codex");
 </script></html>`, { headers: { ...headers, "Content-Type": "text/html; charset=utf-8",
     "Content-Security-Policy": `default-src 'none'; connect-src 'self'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` } });
-});
+};

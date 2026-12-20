@@ -34,11 +34,7 @@ export default withEve({
         throw new Error("Daily quota check failed");
       }
       console.info("Daily quota boundary and individual increase verified");
-      const { start, finish, deliver } = await import("./app/laminar.mjs");
-      const span = start("release");
-      finish(span, "ready");
-      if (!await deliver([span], 5000)) throw new Error("Laminar release trace not acknowledged");
-      console.info("Continuous pilot confirmed and Laminar release trace accepted");
+      if (!process.env.LMNR_PROJECT_API_KEY?.trim()) throw new Error("Laminar key unavailable");
     },
   },
   serverExternalPackages: ["@vercel/board", "eve"],
