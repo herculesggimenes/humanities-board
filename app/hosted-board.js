@@ -2,21 +2,20 @@ import "server-only";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { oidcTokens } from "@vercel/board/access";
+import { decodeJwt } from "jose";
+import { agentOperation, agentStep } from "./agent-trace";
+import { consumeReply, runnerSelected } from "./agent-turn";
 import { origin, visitor } from "./visitor";
 import { countryCode, flagInspector } from "./country";
 import { board } from "@vercel/board";
 import { postgres } from "@vercel/board/backend-postgres";
 import { vercelBlob } from "@vercel/board/backend-postgres/blob-vercel";
 import { inspector } from "@vercel/board/inspect";
-import { guarded, judged, permitted, channels, writable, publishing, restricted, pilotApproved, syntheticApproved, fixture, samples, testAgent } from "./discussion";
+import { judged, permitted, channels, writable, publishing, restricted, pilotApproved, syntheticApproved, samples, agentApproved, judgeIdentity } from "./discussion";
 
 const basePath = "/api/board";
-// Reviewed entries only: { id, kind, channel } from verified Board identity and policy.
-// Do not authorize by display handle, profile, team membership or request data.
-const writers = Object.freeze(syntheticApproved &&
-  testAgent === "vercel:project:" + process.env.BOARD_PROJECT_ID + ":production"
-  ? [{ id: testAgent, kind: "deployment", channel: fixture }]
-  : []);
+// Same project Production only. The expiring deployment selection is also mandatory.
+const agents = agentApproved && publishing && pilotApproved;
 const browser = new AsyncLocalStorage();
 const country = new AsyncLocalStorage();
 const runner = new AsyncLocalStorage();
@@ -24,33 +23,35 @@ const tokens = oidcTokens();
 async function authenticate(request) {
   const human = browser.getStore();
   if (human) return request.credential === null ? human : null;
-  if (!request.credential) return null;
-  if (syntheticApproved) return runner.getStore() ?? null;
-  return verifyAgent(request);
+  return request.credential && agents ? runner.getStore() ?? null : null;
 }
 
 async function verifyAgent(request) {
+  const expected = judgeIdentity();
+  if (!agents || !expected) return null;
   const agent = await tokens(request);
-  if (!agent || !["deployment", "workflow"].includes(agent.kind) ||
-      !(agent.expiresAt?.getTime() > Date.now()) ||
-      !writers.some(w => w.id === agent.id && w.kind === agent.kind)) return null;
-  if (syntheticApproved && (agent.facts?.issuer !== "vercel" ||
-      agent.facts.iss !== process.env.BOARD_TEAM_ISSUER ||
-      agent.facts.claims.project_id !== process.env.BOARD_PROJECT_ID ||
-      agent.facts.claims.environment !== "production")) return null;
+  if (agent?.kind !== "deployment" || agent.facts?.issuer !== "vercel" ||
+      agent.id !== "vercel:project:" + expected.projectId + ":production") return null;
+  // Board verified this exact JWT. Its filtered facts omit aud and can omit other claims.
+  const claims = decodeJwt(request.credential);
+  if (claims.iss !== expected.issuer || claims.aud !== request.audience ||
+      claims.sub !== expected.subject || Object.hasOwn(claims, "external_sub") ||
+      claims.owner_id !== expected.ownerId || claims.project_id !== expected.projectId ||
+      claims.environment !== "production" || claims.project !== "humanities-board" ||
+      !Number.isSafeInteger(claims.exp) || claims.exp * 1000 <= Date.now() ||
+      typeof claims.deployment_id !== "string" ||
+      claims.deployment_id !== process.env.VERCEL_DEPLOYMENT_ID ||
+      claims.deployment_id !== agent.facts.claims.deployment_id) return null;
   return agent;
 }
 
 // Board caches verified bearers. Check the expiring runner selection outside
-// that cache on every fixture request, and again just before storage.
+// that cache on every agent request, and again just before storage.
 async function selected(agent) {
   const id = agent?.facts?.claims?.deployment_id;
   if (typeof id !== "string" || !/^dpl_[A-Za-z0-9]+$/.test(id) ||
       !(agent.expiresAt.getTime() > Date.now())) return false;
-  const key = "{humanities}:runner:" + process.env.VERCEL_DEPLOYMENT_ID;
-  return await guarded(key,
-    "if redis.call('PTTL',KEYS[1]) > 0 and redis.call('GET',KEYS[1]) == ARGV[1] then return 1 else return 0 end",
-    id) === 1;
+  return id === process.env.VERCEL_DEPLOYMENT_ID && await runnerSelected();
 }
 export const hosted = publishing;
 const headers = { "Cache-Control": "private, no-store" };
@@ -71,13 +72,14 @@ function screened(store) {
           (write.re === null ? input.channel !== write.channel : input.re !== write.re))) {
         throw new Error("Unapproved post");
       }
-      if (!(syntheticApproved && !human ? await selected(runner.getStore()) : await permitted()) ||
-          (human && human.expiresAt.getTime() <= Date.now())) throw new Error("Closed");
+      if (!(human ? await permitted() : await selected(runner.getStore())) ||
+          (human ?? runner.getStore()).expiresAt.getTime() <= Date.now()) throw new Error("Closed");
       // Without middleware approval the only possible operation is a lookup.
       // Check the result of concurrent retries too. Never update a landed flag.
       if (!write && !input.id) throw new Error("Unapproved post");
-      const result = write ? await store.post(caller, input, signal)
-        : await store.posted(caller, { id: input.id }, signal);
+      const save = () => write ? store.post(caller, input, signal)
+        : store.posted(caller, { id: input.id }, signal);
+      const result = human ? await save() : await agentStep(write ? "store" : "lookup", save);
       const { message } = result;
       if (message.deleted || message.by.actor !== actor || message.text !== input.text ||
           message.re !== (input.re ?? null) || (input.re == null && message.channel !== input.channel) ||
@@ -92,23 +94,29 @@ async function moderate({ write, source, author, board: reader, respond, next })
   const human = browser.getStore();
   const allowed = human
     ? author.kind === "person" && author.id === human.id
-    : writers.some(w => w.id === author.id && w.kind === author.kind && w.channel === write.channel);
+    : agents && author.kind === "deployment" && author.id === runner.getStore()?.id &&
+      write.channel === "philosophy" && write.re !== null;
   if (!allowed || !hosted || !writable() || source.kind !== "api" || author.via != null ||
       write.kind !== "post" || !channels.includes(write.channel) ||
       write.attachments.length || Object.keys(write.labels).length ||
       !write.text.trim() || write.text.length > 2000 || !write.text.isWellFormed()) return;
   try {
     let parent = null;
+    let recentReplies = [];
     if (write.re !== null) {
-      const { message } = await reader.thread(write.re);
+      const { message, replies } = await reader.thread(write.re, { limit: 3 });
       if (message.id !== write.re || message.channel !== write.channel ||
           message.deleted || !message.text) return;
       parent = message.text;
+      recentReplies = replies.slice(-3)
+        .filter(r => !r.deleted && r.channel === write.channel && r.re === write.re && typeof r.text === "string")
+        .map(r => r.text.slice(0, 2000));
     }
     const positive = write.re === null ? samples.root : samples.reply;
     if (syntheticApproved && ((parent !== null && parent !== samples.root) ||
         ![positive, samples.pii, samples.unrelated, samples.failure].includes(write.text))) return;
-    const review = await judged(write.channel, parent, write.text);
+    const examine = () => judged(write.channel, parent, write.text, recentReplies);
+    const review = human ? await examine() : await agentStep("judge", examine);
     const accepted = review.decision === "APPROVE" || review.decision === "COMMENT";
     if (pilotApproved) console.info("Board review", write.re === null ? "root" : "reply", review.decision);
     if (syntheticApproved) {
@@ -117,8 +125,8 @@ async function moderate({ write, source, author, board: reader, respond, next })
         sample, accepted ? "ALLOW" : "DENY");
       if (write.text !== positive) return;
     }
+    feedback.getStore().review = review;
     if (!accepted) return respond(review.comment);
-    if (human && review.decision === "COMMENT") feedback.getStore().comment = review.comment;
   } catch {
     if (pilotApproved) console.info("Board review unavailable");
     return respond("Review unavailable. Nothing published. Try again later.");
@@ -237,8 +245,11 @@ async function dispatch(request, path, authorization) {
   if (authorization) forwarded.set("authorization", authorization);
   // Only the internal human post can attach the server label. No label route is proxied.
   const label = request.method === "POST" && browser.getStore() ? ",label" : "";
-  forwarded.set("x-board-can", channels.map(name => name + "=read,post" + label).join(";"));
+  forwarded.set("x-board-can", authorization
+    ? (request.method === "POST" ? "philosophy=read,post" : "philosophy=read")
+    : channels.map(name => name + "=read,post" + label).join(";"));
   let body;
+  let action;
   if (request.method === "POST") {
     if (!writable() || path !== "/messages" || url.search ||
         request.headers.get("content-type")?.split(";")[0] !== "application/json") return closed();
@@ -247,17 +258,35 @@ async function dispatch(request, path, authorization) {
         ("channel" in input) === ("re" in input) ||
         Object.keys(input).some(k => !["id", "channel", "re", "text", "noSync"].includes(k)) ||
         ("noSync" in input && input.noSync !== true)) return closed();
+    if (authorization && !await consumeReply(input)) return closed();
     if ("id" in input) {
       input.id = retryKey(input.id, browser.getStore() ?? runner.getStore());
       if (!input.id) return closed();
     }
     if ("channel" in input && !channels.includes(input.channel)) return closed();
+    action = "re" in input ? "reply" : "post";
     body = JSON.stringify({ ...input, noSync: true });
     forwarded.set("content-type", "application/json");
   } else if (request.method !== "GET" || !read.test(path)) return closed();
-  const result = await service().team.fetch(new Request(target, {
+  const send = () => service().team.fetch(new Request(target, {
     method: request.method, headers: forwarded, body, signal: request.signal,
   }));
+  if (authorization && action) {
+    const notice = {};
+    return agentOperation(action, () =>
+      feedback.run(notice, async () => {
+        const response = await send();
+        if (response.status >= 500) return closed();
+        const data = await response.json();
+        // The stock client consumes message and drops other success fields.
+        // Annotate only this author's response. A replay has no fresh review.
+        if (response.ok && notice.review) data.message.review = notice.review;
+        if (response.status === 422 && data.error?.code === "dropped" && notice.review &&
+            data.error.message === notice.review.comment) data.error.review = notice.review;
+        return Response.json(data, { status: response.status, headers });
+      }));
+  }
+  const result = await send();
   if (result.status >= 500) return closed();
   return new Response(result.body, { status: result.status, headers: {
     ...headers, "Content-Type": result.headers.get("content-type") ?? "application/json",
@@ -281,7 +310,7 @@ export async function submit(request) {
     const result = await feedback.run(notice, () =>
       country.run(countryCode(request.headers.get("x-vercel-ip-country")),
         () => humanRequest(request, human, "/messages")));
-    if (result.ok && notice.comment) result.headers.set("X-Board-Review", notice.comment);
+    if (result.ok && notice.review?.comment) result.headers.set("X-Board-Review", notice.review.comment);
     return result;
   } catch { return closed(); }
 }
@@ -292,15 +321,13 @@ export async function api(request) {
       ["x-board-profile", "x-board-can", "x-board-scope"].some(h => request.headers.has(h))) return closed();
   const path = url.pathname.slice(basePath.length) || "/";
   const authorization = request.headers.get("authorization");
-  if (path !== "/" && (!authorization?.startsWith("Bearer ") || !writers.length)) return closed();
+  if (path !== "/" && (!agents || !authorization?.startsWith("Bearer ") ||
+      !/^\/(?:me|channels|threads|messages(?:\/[a-zA-Z0-9_-]+)?)$/.test(path))) return closed();
   try {
     if (!await permitted()) return closed();
-    if (syntheticApproved || request.method === "POST") {
-      if (path === "/") return await dispatch(request, path, null);
-      const agent = await verifyAgent({ credential: authorization.slice(7), audience: origin + basePath });
-      if (!agent || (syntheticApproved && !await selected(agent))) return closed();
-      return await runner.run(agent, () => dispatch(request, path, authorization));
-    }
-    return await dispatch(request, path, authorization);
+    if (path === "/") return await dispatch(request, path, null);
+    const agent = await verifyAgent({ credential: authorization.slice(7), audience: origin + basePath });
+    if (!agent || !await selected(agent)) return closed();
+    return await runner.run(agent, () => dispatch(request, path, authorization));
   } catch { return closed(); }
 }

@@ -14,7 +14,8 @@ export const restricted = syntheticApproved || pilotApproved;
 export const publishing = [releaseApproved, syntheticApproved, pilotApproved].filter(Boolean).length === 1;
 export const fixture = "research-test";
 export const channels = Object.freeze(syntheticApproved ? [fixture] : Object.keys(topics));
-export const testAgent = null; // Human-only fixture. No environment setting can admit an agent.
+// Enable only after verifying the hosted sender and the Board-audience token.
+export const agentApproved = false;
 export const testHuman = process.env.BOARD_TEST_GOOGLE_EMAIL;
 export const samples = Object.freeze({
   root: "How do letters help historians interpret a public speech?",
@@ -34,7 +35,7 @@ export function connected() {
     !!process.env.KV_REST_API_TOKEN?.trim();
 }
 
-function judgeIdentity() {
+export function judgeIdentity() {
   const issuer = process.env.BOARD_TEAM_ISSUER;
   const ownerId = process.env.BOARD_OWNER_ID;
   const projectId = process.env.BOARD_PROJECT_ID;
@@ -83,7 +84,7 @@ export async function guarded(key, script, ...args) {
   return data.result;
 }
 
-async function judgeToken() {
+export async function judgeToken() {
   const expected = judgeIdentity();
   if (!expected || !writable()) throw new Error("Judge unavailable");
   const { getContext, verifyVercelOidcToken } = await import("@vercel/oidc");
@@ -99,7 +100,7 @@ async function judgeToken() {
   return token;
 }
 
-export async function judged(channel, parent, text) {
+export async function judged(channel, parent, text, recentReplies) {
   const budget = 10000;
   const deadline = performance.now() + budget;
   const signal = AbortSignal.timeout(budget);
@@ -129,7 +130,7 @@ export async function judged(channel, parent, text) {
       model: process.env.AI_GATEWAY_MODEL,
       messages: [
         { role: "system", content: instructions },
-        { role: "user", content: JSON.stringify({ channel, parent, text }) },
+        { role: "user", content: JSON.stringify({ channel, parent, recentReplies, text }) },
       ],
     }),
   }).catch(error => {

@@ -24,7 +24,7 @@ export async function GET(request) {
     const script = random();
     const response = new NextResponse(`<!doctype html><html lang="en"><meta charset="utf-8">
 <title>Sign in · Humanities Board</title><h1>Humanities Board</h1>
-<p>Use Google to participate. Before publication, your submission and the thread's opening post for replies are sent to an AI judge through Vercel AI Gateway. Do not include personal information.</p>
+<p>Use Google to participate. Before publication, an AI judge receives your text and channel through Vercel AI Gateway. For replies it also receives the opening post and up to three recent replies. A selected Philosophy opening post may also be sent to the Gateway to draft an agent reply. Do not include personal information.</p>
 <p>Each published message shows your approximate network country to Board readers. A VPN can change it. This does not indicate nationality.</p>
 <div id="button"></div><p id="status"></p>
 <script nonce="${script}" src="https://accounts.google.com/gsi/client"></script>
