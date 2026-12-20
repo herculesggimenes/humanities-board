@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { authorize, configuration } from "../auth";
 import { channel, listing, thread } from "../fixture";
 
@@ -72,22 +71,13 @@ export async function GET(request) {
     }, { headers });
   }
 
-  const { status, me, signedDeployment } = await authorize(request, config);
+  const { status, me } = await authorize(request, config);
   if (status === 503) return deny(503, "unavailable", "Board unavailable.");
   if (status === 401) return deny(401, "invalid_token", "Authentication required.");
   if (status !== 200) return deny(403, "forbidden", "Read denied.");
-  // Presence at the Function only. Protection can consume headers upstream.
-  console.info("fixture", {
-    verifiedBearer: true, signedDeployment, identity, list, detail,
-    trustedHeader: request.headers.has("x-vercel-trusted-oidc-idp-token"),
-    bypassHeader: request.headers.has("x-vercel-protection-bypass"),
-  });
-  if (request.headers.has("x-vercel-protection-bypass")) return deny(403, "forbidden", "Denied.");
-  if (identity && !me) return deny(403, "forbidden", "Identity unavailable.");
-  const { VERCEL_DEPLOYMENT_ID: id, VERCEL_GIT_COMMIT_SHA: sha } = process.env;
-  if (!/^dpl_[A-Za-z0-9]+$/.test(id ?? "") || !/^[a-f0-9]{40}$/.test(sha ?? ""))
-    return deny(503, "unavailable", "Board unavailable.");
-  // Correlation only. Never use this unsigned value for authorization.
-  const gateA = createHash("sha256").update([id, sha, pathname].join(":")).digest("hex");
-  return Response.json({ ...(identity ? me : list ? listing : thread), gateA }, { headers });
+  if (identity) {
+    if (!me) return deny(403, "forbidden", "Identity unavailable.");
+    return Response.json(me, { headers });
+  }
+  return Response.json(list ? listing : thread, { headers });
 }
