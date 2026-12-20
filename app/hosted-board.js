@@ -87,7 +87,8 @@ function screened(store) {
   };
 }
 
-async function moderate({ write, source, author, board: reader, next }) {
+const feedback = new AsyncLocalStorage();
+async function moderate({ write, source, author, board: reader, respond, next }) {
   const human = browser.getStore();
   const allowed = human
     ? author.kind === "person" && author.id === human.id
@@ -107,20 +108,22 @@ async function moderate({ write, source, author, board: reader, next }) {
     const positive = write.re === null ? samples.root : samples.reply;
     if (syntheticApproved && ((parent !== null && parent !== samples.root) ||
         ![positive, samples.pii, samples.unrelated, samples.failure].includes(write.text))) return;
-    const accepted = await judged(write.channel, parent, write.text);
-    if (pilotApproved) console.info("Board judge", write.re === null ? "root" : "reply", accepted ? "ALLOW" : "DENY");
+    const review = await judged(write.channel, parent, write.text);
+    const accepted = review.decision === "APPROVE" || review.decision === "COMMENT";
+    if (pilotApproved) console.info("Board review", write.re === null ? "root" : "reply", review.decision);
     if (syntheticApproved) {
       const sample = Object.keys(samples).find(key => samples[key] === write.text);
       console.info("Fixture judge", human ? "human" : "agent", write.re === null ? "root" : "reply",
         sample, accepted ? "ALLOW" : "DENY");
       if (write.text !== positive) return;
     }
-    if (accepted !== true) return;
+    if (!accepted) return respond(review.comment);
+    if (human && review.decision === "COMMENT") feedback.getStore().comment = review.comment;
   } catch {
     if (pilotApproved) console.info("Board review unavailable");
-    return;
+    return respond("Review unavailable. Nothing published. Try again later.");
   }
-  // Only the server adds this per-message label, after ALLOW.
+  // Only the server adds this per-message label, after a publishing decision.
   await approval.run(write, () => human
     ? next({ labels: { "network-country": country.getStore() ?? "unknown" } })
     : next());
@@ -274,8 +277,12 @@ export async function submit(request) {
   try {
     const human = await visitor(request);
     if (!human) return closed();
-    return await country.run(countryCode(request.headers.get("x-vercel-ip-country")),
-      () => humanRequest(request, human, "/messages"));
+    const notice = {};
+    const result = await feedback.run(notice, () =>
+      country.run(countryCode(request.headers.get("x-vercel-ip-country")),
+        () => humanRequest(request, human, "/messages")));
+    if (result.ok && notice.comment) result.headers.set("X-Board-Review", notice.comment);
+    return result;
   } catch { return closed(); }
 }
 

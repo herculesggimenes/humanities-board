@@ -37,7 +37,11 @@ export function flagInspector(source, channels) {
   const listing = "while(t!==void 0);return e}async function fC()";
   const create = 'e.path===``&&/* @__PURE__ */ (0,Z.jsx)(`button`,{className:`tool`,title:`New channel`';
   if (!source.includes(listing) || !source.includes(create)) throw new Error("Inspector channel mismatch");
-  return "/* Humanities Board: fixed channels and country, modified Inspector 0.87.1 */\n" + source
+  // In this pinned Inspector, Xy displays a private six-second toast.
+  const send = "fetch(e,{...t,headers:n})";
+  if (!source.includes(send)) throw new Error("Inspector transport mismatch");
+  return "/* Humanities Board: fixed channels, country and review, modified Inspector 0.87.1 */\n" + source
+    .replace(send, send + '.then(r=>{const note=r.headers.get("X-Board-Review");if(r.ok&&note)Xy(note);return r})')
     .replace(listing, `while(t!==void 0);return ${JSON.stringify(channels)}.map(path=>
       e.find(item=>item.path===path)??{path,lastIndex:0,messages:0,threads:0})}async function fC()`)
     .replace(create, "false&&" + create)

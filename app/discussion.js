@@ -1,5 +1,5 @@
 import "server-only";
-import { instructions } from "../policy/judge";
+import { instructions, reviewResult } from "../policy/judge";
 
 export const topics = {
   history: "History",
@@ -144,9 +144,8 @@ export async function judged(channel, parent, text) {
       choices.length !== 1 || choice?.finish_reason !== "stop" ||
       choice.message?.role !== "assistant" || choice.message.refusal != null ||
       (calls != null && (!Array.isArray(calls) || calls.length !== 0)) ||
-      choice.message.function_call != null ||
-      !["ALLOW", "DENY"].includes(choice.message.content)) throw new Error("Judge unavailable");
-  return choice.message.content === "ALLOW";
+      choice.message.function_call != null) throw new Error("Judge unavailable");
+  return reviewResult(choice.message.content, text);
 }
 
 export async function permitted() {
