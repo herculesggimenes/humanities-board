@@ -39,8 +39,9 @@ google.accounts.id.initialize({client_id:"${client}",nonce:"${nonce}",callback:a
 }});
 google.accounts.id.renderButton(document.getElementById("button"),{type:"standard"});
 </script></html>`, { headers: { ...headers, "Content-Type": "text/html; charset=utf-8",
+      "Referrer-Policy": "strict-origin",
       "Cross-Origin-Opener-Policy": "same-origin-allow-popups",
-      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${script}' https://accounts.google.com/gsi/client; frame-src https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/; style-src https://accounts.google.com/gsi/style; style-src-attr 'unsafe-inline'; img-src data:; frame-ancestors 'none'; base-uri 'none'`,
+      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${script}' https://accounts.google.com/gsi/client; frame-src https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/; style-src 'unsafe-inline' https://accounts.google.com/gsi/style; img-src data:; frame-ancestors 'none'; base-uri 'none'`,
     } });
     response.cookies.set("__Host-login", nonce, { ...cookie, maxAge: 300 });
     return response;
