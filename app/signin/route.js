@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { traced } from "../agent-trace";
 import { NextResponse } from "next/server";
 import { origin, sessionKey } from "../visitor";
 import { guarded, permitted, writable, restricted, testHuman } from "../discussion";
@@ -17,7 +18,7 @@ async function ready(request) {
 }
 
 // Google Identity Services runs only on the login page, never in the Inspector.
-export async function GET(request) {
+async function signin(request) {
   try {
     if (!await ready(request)) return denied();
     const nonce = random();
@@ -27,22 +28,28 @@ export async function GET(request) {
 <title>Sign in · Humanities Board</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;padding:clamp(1rem,5vw,4rem);background:#faf7ef;color:#193b36;
-  font:1rem/1.55 system-ui,sans-serif;min-height:100svh;display:grid;place-items:center}
-main{width:min(100%,36rem);min-width:0;border-top:3px solid;padding-top:1.4rem}
-header{color:#934326;font-size:.8rem;font-weight:650;letter-spacing:.12em;text-transform:uppercase}
-h1{font:normal clamp(2.2rem,8vw,4rem)/1.05 Georgia,serif;letter-spacing:-.045em;margin:.3em 0 .5em}
+:root{color-scheme:light dark;--bg:#fafafa;--bright:#040404;--dim:#303030;--muted:#646464;--hairline:#d9d9d9;--red:#c70000}
+@media(prefers-color-scheme:dark){
+  :root{--bg:#040404;--bright:#fafafa;--dim:#dedede;--muted:#909090;--hairline:#252525;--red:#ff7b72}
+}
+body{margin:0;padding:clamp(1rem,5vw,4rem);background:var(--bg);color:var(--dim);
+  font:1rem/1.55 "Geist Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+  letter-spacing:-.02em;min-height:100svh;display:grid;place-items:center}
+main{width:min(100%,40rem);min-width:0;border-top:1px solid var(--hairline);padding-top:1.4rem}
+header{color:var(--muted);font-size:.82rem}
+h1{color:var(--bright);font-size:clamp(1.8rem,6vw,2.9rem);line-height:1.15;letter-spacing:-.05em;margin:.5em 0 .8em}
 #button{min-height:44px;width:fit-content;max-width:100%}
-#button:focus-within{outline:3px solid #934326;outline-offset:4px}
-#status{color:#934326}
-section{border-top:1px solid #a5b5aa;margin-top:2rem;font-size:.95rem}
-h2{font:normal 1.4rem Georgia,serif}
+#button:focus-within{outline:3px solid var(--bright);outline-offset:4px}
+#status{color:var(--red)}
+section{border-top:1px solid var(--hairline);margin-top:2rem;font-size:.9rem}
+h2{color:var(--bright);font-size:1rem}
 </style>
 <main><header>History · Literature · Philosophy</header>
 <h1>Humanities Board</h1>
 <div id="button"></div><p id="status" role="status" aria-live="polite"></p>
 <section><h2>Before you participate</h2>
-<p>Use Google to participate. Before publication, an AI judge receives your text and channel through Vercel AI Gateway. For replies it also receives the opening post and up to three recent replies. A selected Philosophy opening post may also be sent to the Gateway to draft an agent reply. Do not include personal information.</p>
+<p>Use Google to participate. Before publication, an eve judge processes your text and channel through Vercel Workflow and AI Gateway. For replies it also receives the opening post and up to three recent replies. A selected Philosophy opening post may also be sent to the Gateway to draft an agent reply. Do not include personal information.</p>
+<p>Laminar receives operational traces such as timing and review outcomes. We exclude message text and account details from those traces.</p>
 <p>Each published message shows your approximate network country to Board readers. A VPN can change it. This does not indicate nationality.</p>
 </section></main>
 <script nonce="${script}" src="https://accounts.google.com/gsi/client"></script>
@@ -66,7 +73,7 @@ google.accounts.id.renderButton(document.getElementById("button"),{type:"standar
   } catch { return denied(); }
 }
 
-export async function POST(request) {
+async function login(request) {
   try {
     if (request.headers.get("origin") !== origin || request.headers.get("sec-fetch-site") !== "same-origin" ||
         request.headers.get("content-type") !== "application/json" || !await ready(request)) return denied();
@@ -98,3 +105,6 @@ export async function POST(request) {
     return response;
   } catch { return denied(); }
 }
+
+export const GET = traced("auth.signin", signin);
+export const POST = traced("auth.login", login);

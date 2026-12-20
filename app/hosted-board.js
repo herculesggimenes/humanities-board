@@ -3,21 +3,23 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { oidcTokens } from "@vercel/board/access";
 import { decodeJwt } from "jose";
-import { agentOperation, agentStep } from "./agent-trace";
-import { consumeReply, runnerSelected } from "./agent-turn";
+import { publishedExample, traceStep } from "./agent-trace";
+import { consumeReply, runnerSelected, selection, stillAuthorized } from "./agent-turn";
 import { origin, visitor } from "./visitor";
 import { countryCode, flagInspector } from "./country";
 import { board } from "@vercel/board";
 import { postgres } from "@vercel/board/backend-postgres";
 import { vercelBlob } from "@vercel/board/backend-postgres/blob-vercel";
 import { inspector } from "@vercel/board/inspect";
-import { judged, permitted, channels, writable, publishing, restricted, pilotApproved, syntheticApproved, samples, agentApproved, judgeIdentity } from "./discussion";
+import { full, overrides, reserve, usage } from "./quota.mjs";
+import { guarded, judged, permitted, channels, writable, publishing, restricted, pilotApproved, syntheticApproved, samples, judgeIdentity } from "./discussion";
 
 const basePath = "/api/board";
 // Same project Production only. The expiring deployment selection is also mandatory.
-const agents = agentApproved && publishing && pilotApproved;
+const agents = publishing && pilotApproved;
 const browser = new AsyncLocalStorage();
 const country = new AsyncLocalStorage();
+const submission = new AsyncLocalStorage();
 const runner = new AsyncLocalStorage();
 const tokens = oidcTokens();
 async function authenticate(request) {
@@ -72,18 +74,22 @@ function screened(store) {
           (write.re === null ? input.channel !== write.channel : input.re !== write.re))) {
         throw new Error("Unapproved post");
       }
-      if (!(human ? await permitted() : await selected(runner.getStore())) ||
+      const active = human
+        ? (await visitor(submission.getStore()))?.id === human.id
+        : await selected(runner.getStore()) && !!write && await stillAuthorized(write);
+      if (!active ||
           (human ?? runner.getStore()).expiresAt.getTime() <= Date.now()) throw new Error("Closed");
       // Without middleware approval the only possible operation is a lookup.
       // Check the result of concurrent retries too. Never update a landed flag.
       if (!write && !input.id) throw new Error("Unapproved post");
       const save = () => write ? store.post(caller, input, signal)
         : store.posted(caller, { id: input.id }, signal);
-      const result = human ? await save() : await agentStep(write ? "store" : "lookup", save);
+      const result = await traceStep(write ? "store" : "lookup", save);
       const { message } = result;
       if (message.deleted || message.by.actor !== actor || message.text !== input.text ||
           message.re !== (input.re ?? null) || (input.re == null && message.channel !== input.channel) ||
           !channels.includes(message.channel)) throw new Error("Conflicting post");
+      if (write) publishedExample(message.text, samples);
       return result;
     },
   };
@@ -116,7 +122,7 @@ async function moderate({ write, source, author, board: reader, respond, next })
     if (syntheticApproved && ((parent !== null && parent !== samples.root) ||
         ![positive, samples.pii, samples.unrelated, samples.failure].includes(write.text))) return;
     const examine = () => judged(write.channel, parent, write.text, recentReplies);
-    const review = human ? await examine() : await agentStep("judge", examine);
+    const review = await traceStep("judge", examine);
     const accepted = review.decision === "APPROVE" || review.decision === "COMMENT";
     if (pilotApproved) console.info("Board review", write.re === null ? "root" : "reply", review.decision);
     if (syntheticApproved) {
@@ -127,6 +133,13 @@ async function moderate({ write, source, author, board: reader, respond, next })
     }
     feedback.getStore().review = review;
     if (!accepted) return respond(review.comment);
+    // A replay resolved by Board before moderation consumes no new slot.
+    // Do not refund an ambiguous storage failure that may already have committed.
+    const principal = human?.id ?? runner.getStore()?.id;
+    if (!principal || principal !== author.id) return;
+    const slot = await traceStep("quota", () => guarded([usage(principal), overrides], reserve, principal));
+    if (slot === 0) return respond(full);
+    if (slot !== 1) throw new Error("Quota unavailable");
   } catch {
     if (pilotApproved) console.info("Board review unavailable");
     return respond("Review unavailable. Nothing published. Try again later.");
@@ -178,7 +191,7 @@ export async function view(request) {
   if (request.method !== "GET" || url.origin !== origin) return closed();
   const path = url.pathname.slice("/board".length);
   if (path === "/board" || path.startsWith("/board/")) {
-    if (!read.test(path.slice("/board".length) || "/")) return closed();
+    if (!read.test(path.slice("/board".length) || "/")) return new Response(null, { status: 404, headers });
   }
   try {
     if ((restricted && !writable()) || !await permitted()) return closed();
@@ -189,6 +202,9 @@ export async function view(request) {
       return new Response(null, { status: 303, headers: { ...headers, Location: "/signin" } });
     }
     let response;
+    if (human && /^\/(inbox|tasks|settings)(?:\/|$)/.test(path)) {
+      return new Response(null, { status: 303, headers: { ...headers, Location: "/board/activity" } });
+    }
     if (human && proxy) {
       response = await humanRequest(request, human, path.slice(6) || "/");
     } else {
@@ -213,8 +229,10 @@ export async function view(request) {
     const stream = response.headers.get("content-type")?.includes("text/event-stream");
     const body = stream && response.body ? response.body.pipeThrough(new TransformStream({
       async transform(chunk, controller) {
-        if (!await permitted().catch(() => false) ||
-            (human && human.expiresAt.getTime() <= Date.now())) return controller.terminate();
+        const session = await visitor(request).catch(() => null);
+        if (!session || session.id !== human?.id || human.expiresAt.getTime() <= Date.now()) {
+          return controller.terminate();
+        }
         controller.enqueue(chunk);
       },
     })) : response.body;
@@ -273,7 +291,7 @@ async function dispatch(request, path, authorization) {
   }));
   if (authorization && action) {
     const notice = {};
-    return agentOperation(action, () =>
+    return traceStep(action, () =>
       feedback.run(notice, async () => {
         const response = await send();
         if (response.status >= 500) return closed();
@@ -286,7 +304,7 @@ async function dispatch(request, path, authorization) {
         return Response.json(data, { status: response.status, headers });
       }));
   }
-  const result = await send();
+  const result = action ? await traceStep(action, send) : await send();
   if (result.status >= 500) return closed();
   return new Response(result.body, { status: result.status, headers: {
     ...headers, "Content-Type": result.headers.get("content-type") ?? "application/json",
@@ -309,7 +327,7 @@ export async function submit(request) {
     const notice = {};
     const result = await feedback.run(notice, () =>
       country.run(countryCode(request.headers.get("x-vercel-ip-country")),
-        () => humanRequest(request, human, "/messages")));
+        () => submission.run(request, () => humanRequest(request, human, "/messages"))));
     if (result.ok && notice.review?.comment) result.headers.set("X-Board-Review", notice.review.comment);
     return result;
   } catch { return closed(); }
@@ -321,15 +339,25 @@ export async function api(request) {
       ["x-board-profile", "x-board-can", "x-board-scope"].some(h => request.headers.has(h))) return closed();
   const path = url.pathname.slice(basePath.length) || "/";
   const authorization = request.headers.get("authorization");
-  // A temporary runner selection alone can verify identity, never read messages or write.
-  const probe = pilotApproved && request.method === "GET" && path === "/me" && !url.search;
-  if (path !== "/" && ((!agents && !probe) || !authorization?.startsWith("Bearer ") ||
-      !/^\/(?:me|channels|threads|messages(?:\/[a-zA-Z0-9_-]+)?)$/.test(path))) return closed();
+  const probe = request.method === "GET" && path === "/me" && !url.search;
+  const opening = request.method === "GET" && url.search === "?limit=1" &&
+    /^\/messages\/([1-9][0-9]{0,18})$/.exec(path);
+  const reply = request.method === "POST" && path === "/messages" && !url.search;
+  if (path !== "/" && (!agents || !authorization?.startsWith("Bearer ") ||
+      !(probe || opening || reply))) return closed();
   try {
     if (!await permitted()) return closed();
     if (path === "/") return await dispatch(request, path, null);
     const agent = await verifyAgent({ credential: authorization.slice(7), audience: origin + basePath });
     if (!agent || !await selected(agent)) return closed();
-    return await runner.run(agent, () => dispatch(request, path, authorization));
+    if (opening && (await selection())?.root !== opening[1]) return closed();
+    const response = await runner.run(agent, () => dispatch(request, path, authorization));
+    if (!opening || !response.ok) return response;
+    const { message, cursor } = await response.json();
+    if (message?.id !== opening[1] || message.channel !== "philosophy" || message.re != null ||
+        message.deleted || !await selected(agent) || (await selection())?.root !== opening[1]) return closed();
+    // The runner only needs the opening, never other participants or their replies.
+    return Response.json({ message: { id: message.id, text: message.text, channel: message.channel, re: null },
+      replies: [], cursor }, { headers });
   } catch { return closed(); }
 }

@@ -23,6 +23,7 @@ export function flagInspector(source, channels) {
       "b11c5210483f7926d1d88265d25f46a74e719367d7ee112728e37f1bd574127f") {
     throw new Error("Inspector version mismatch");
   }
+  source = discussionOnly(source);
   const badge = `(() => {
     if (!e.by.actor.startsWith("humanities:google:")) return null;
     const code = e.labels["network-country"];
@@ -40,7 +41,7 @@ export function flagInspector(source, channels) {
   // In this pinned Inspector, Xy displays a private six-second toast.
   const send = "fetch(e,{...t,headers:n})";
   if (!source.includes(send)) throw new Error("Inspector transport mismatch");
-  return "/* Humanities Board: fixed channels, country and review, modified Inspector 0.87.1 */\n" + source
+  return "/* Humanities Board: discussion only, sign out, fixed channels, country and review, modified Inspector 0.87.1 */\n" + source
     .replace(send, send + '.then(r=>{const note=r.headers.get("X-Board-Review");if(r.ok&&note)Xy(note);return r})')
     .replace(listing, `while(t!==void 0);return ${JSON.stringify(channels)}.map(path=>
       e.find(item=>item.path===path)??{path,lastIndex:0,messages:0,threads:0})}async function fC()`)
@@ -49,4 +50,51 @@ export function flagInspector(source, channels) {
     .replace("_=Object.entries(e.labels).filter(([t])=>", '_=Object.entries(e.labels).filter(([t])=>t!=="network-country"&&')
     .replace("function Fx(e,t,n=!1){return!!e&&",
       'function Fx(e,t,n=!1){return!!e&&e.labels?.["network-country"]===t.labels?.["network-country"]&&');
+}
+
+// The hash above pins these edits to 0.87.1. Remove unavailable views from
+// navigation and startup, rather than exposing admin APIs or inventing data.
+function discussionOnly(source) {
+  const replace = (from, to) => {
+    if (!source.includes(from)) throw new Error("Inspector presentation mismatch");
+    source = source.replace(from, () => to);
+  };
+  const between = (from, until, to) => {
+    const a = source.indexOf(from);
+    const b = source.indexOf(until, a + from.length);
+    if (a < 0 || b < 0) throw new Error("Inspector navigation mismatch");
+    replace(source.slice(a, b), to);
+  };
+  replace('async function ew(){', 'async function ew(){return;');
+  replace('let Yw=!0,Xw=', 'let Yw=!1,Xw=');
+  replace('async function mT(e=aC.everySchedule){', 'async function mT(e=aC.everySchedule){return;');
+  between(',aT(),mT(),eT(),Iw({state:`open`', '}let mC=null;', '');
+  between('{key:`view:inbox`', '{key:`view:activity`', '');
+  between(',{key:`view:tasks`', '],c0=', '');
+  between('(0,Z.jsxs)(sX,{to:fX(n)', '(0,Z.jsxs)(sX,{to:`/activity`', '');
+  between('(0,Z.jsxs)(sX,{to:`/tasks`,className:`item view`', 'l.map(S)', '');
+  between('(0,Z.jsxs)(sX,{to:`/settings/access`', '(0,Z.jsx)(s2,{me:e.me})', '');
+  replace('let r=t.find(e=>e.path===n);if(r)return{view:`page`',
+    'if(n==="/"||["inbox","tasks","settings"].includes(n.split("/")[1]))return{view:"activity"};let r=t.find(e=>e.path===n);if(r)return{view:`page`');
+  replace('onTyping:()=>IC(t)', 'onTyping:()=>{}');
+  replace('!v&&/* @__PURE__ */ (0,Z.jsx)(wQ,{title:`Send later`',
+    'false&&/* @__PURE__ */ (0,Z.jsx)(wQ,{title:`Send later`');
+  between('(0,Z.jsx)(_Q,{onClick:()=>c(!0),children:`Labels…`}',
+    'e.text&&/* @__PURE__ */ (0,Z.jsx)(_Q,{onClick:()=>void A$(e.text', '');
+  // Inspector forbids form submission in its CSP. Use same-origin fetch.
+  replace('function s2({me:e}){', `function s2({me:e}){
+    return (0,Z.jsx)("button",{type:"button",className:"item settings",style:{color:"var(--bright)",minHeight:44},children:"Sign out",
+      onClick:async event=>{
+        const button=event.currentTarget;
+        button.disabled=true;
+        try {
+          const response=await fetch("/signout",{method:"POST",redirect:"error",
+            headers:{"x-inspect-token":"page"}});
+          if(response.status===204){location.replace("/signin");return}
+        } catch {}
+        button.disabled=false;
+        Xy("Sign out failed. Please try again.");
+      }});
+  `);
+  return source;
 }

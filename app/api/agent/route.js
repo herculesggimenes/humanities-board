@@ -1,15 +1,17 @@
+import { draftUsage, traced, traceStep } from "../../agent-trace";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { decodeJwt } from "jose";
-import { agentApproved, judgeToken, pilotApproved, writable } from "../../discussion";
+import { judgeToken, pilotApproved, writable } from "../../discussion";
 import { origin, visitor } from "../../visitor";
-import { authorizeReply, claimRoot, runnerSelected } from "../../agent-turn";
+import { authorizeReply, claimRoot, runnerSelected, selection } from "../../agent-turn";
+import { full } from "../../quota.mjs";
 import { reviewResult } from "../../../policy/judge";
 
 export const runtime = "nodejs";
-export const maxDuration = 60;
+export const maxDuration = 120;
 const board = origin + "/api/board";
 const answer = (status, result) => Response.json({ result }, {
   status, headers: { "Cache-Control": "private, no-store" },
@@ -22,7 +24,7 @@ async function cli(token, args, input) {
     const bin = resolve(process.cwd(), "node_modules/@vercel/board/dist/cli.mjs");
     return await new Promise((accept, reject) => {
       const child = execFile(process.execPath, [bin, ...args, "--json"], {
-        cwd: home, timeout: input ? 20000 : 10000, killSignal: "SIGKILL", maxBuffer: 65536,
+        cwd: home, timeout: input ? 45000 : 12000, killSignal: "SIGKILL", maxBuffer: 65536,
         env: {
           HOME: home, XDG_CONFIG_HOME: home, XDG_DATA_HOME: home, TMPDIR: home,
           VERCEL: "1", VERCEL_ENV: "production", VERCEL_OIDC_TOKEN: token, BOARD_URL: board,
@@ -33,6 +35,7 @@ async function cli(token, args, input) {
           if (input && Number.isInteger(error.code) && !error.killed) {
             const failure = JSON.parse(stderr).data?.error;
             if (failure?.status === 422 && failure.code === "dropped") {
+              if (failure.message === full) return accept({ limited: true });
               for (const decision of ["REQUEST_CHANGES", "REJECT"]) {
                 const review = reviewResult(decision);
                 if (review.comment === failure.message) return accept({ dropped: review });
@@ -63,7 +66,8 @@ async function draft(token, opening) {
     }),
   });
   if (response.status !== 200) throw new Error();
-  const { error, choices } = await response.json();
+  const { error, choices, usage } = await response.json();
+  draftUsage(usage);
   const m = choices?.[0]?.message;
   if (error != null || !Array.isArray(choices) || choices.length !== 1 ||
       choices[0]?.finish_reason !== "stop" || m?.role !== "assistant" || m.refusal != null ||
@@ -73,25 +77,49 @@ async function draft(token, opening) {
   return m.content.trim();
 }
 
-export async function POST(request) {
+// Empty POSTs may still have a body stream. Do not trust Content-Length.
+async function readTurn(request, action) {
+  const reader = request.body?.getReader();
+  const buffer = new Uint8Array(action === "codex" ? 16000 : 0);
+  let used = 0;
+  while (reader) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (used + value.length > buffer.length) {
+      await reader.cancel();
+      throw new Error("Invalid turn");
+    }
+    buffer.set(value, used);
+    used += value.length;
+  }
+  if (action !== "codex") return null;
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, used)));
+}
+
+async function turn(request) {
   const action = request.headers.get("x-board-turn");
   const denied = () => answer(403, "closed");
-  if ((!agentApproved && action !== "probe") || !pilotApproved || !writable() || request.url !== origin + "/api/agent" ||
+  if (!pilotApproved || !writable() || request.url !== origin + "/api/agent" ||
       request.headers.get("origin") !== origin || request.headers.get("sec-fetch-site") !== "same-origin" ||
-      request.headers.has("authorization") || (request.headers.get("content-length") ?? "0") !== "0" ||
-      !["probe", "reply"].includes(action)) return denied();
+      request.headers.has("authorization") ||
+      !["probe", "read", "codex", "reply"].includes(action) ||
+      (action === "codex" && request.headers.get("content-type") !== "application/json")) return denied();
   let stage = "session";
   try {
     const human = await visitor(request);
-    if (!human) return denied();
+    if (!human || !await runnerSelected()) return denied();
+    const supplied = await readTurn(request, action);
+    if (action === "codex" && (!supplied || Object.keys(supplied).length !== 2 ||
+        typeof supplied.root !== "string" || typeof supplied.text !== "string" ||
+        !supplied.text.trim() || supplied.text.length > 2000 || !supplied.text.isWellFormed() ||
+        supplied.text.includes("```"))) return denied();
     const id = process.env.VERCEL_DEPLOYMENT_ID;
-    if (!await runnerSelected()) return denied();
     stage = "identity";
     const token = await judgeToken();
     const claims = decodeJwt(token);
     if (claims.deployment_id !== id || claims.exp * 1000 <= Date.now() + 90000) return denied();
     stage = "whoami";
-    const me = await cli(token, ["whoami"]);
+    const me = await traceStep("whoami", () => cli(token, ["whoami"]));
     const principal = "vercel:project:" + process.env.BOARD_PROJECT_ID + ":production";
     if (me.board !== board || me.source !== "Vercel OIDC" || me.kind !== "deployment" ||
         me.actor !== principal || me.principal !== principal || me.profile !== null || me.via != null ||
@@ -99,21 +127,27 @@ export async function POST(request) {
         me.can.philosophy.length !== 1 || me.can.philosophy[0] !== "read" ||
         !(Date.parse(me.expiresAt) > Date.now())) return denied();
     if (action === "probe") return answer(200, "identity verified");
-    stage = "claim";
-    const nonce = randomUUID();
-    const root = await claimRoot(nonce);
-    if (typeof root !== "string" || !/^[A-Za-z0-9_-]{1,160}$/.test(root)) return denied();
+    const selected = await selection();
+    if (!selected || !await runnerSelected() ||
+        (action === "reply" ? selected.mode !== "gateway" : selected.mode !== "codex") ||
+        (supplied && supplied.root !== selected.root)) return denied();
+    const { root } = selected;
     stage = "read";
-    const { message } = await cli(token, ["read", "#" + root, "--limit", "1"]);
+    const { message } = await traceStep("read", () => cli(token, ["read", "#" + root, "--limit", "1"]));
     if (message.id !== root || message.channel !== "philosophy" || message.re != null ||
         message.deleted || typeof message.text !== "string" || !message.text.trim() ||
-        message.text.length > 2000 || !await runnerSelected() || human.expiresAt.getTime() <= Date.now()) return denied();
+        message.text.length > 2000 || !await runnerSelected() || (await visitor(request))?.id !== human.id || human.expiresAt.getTime() <= Date.now()) return denied();
+    if (action === "read") return answer(200, { root, opening: message.text });
+    stage = "claim";
+    const nonce = randomUUID();
+    if (!await claimRoot(selected, nonce)) return denied();
     stage = "draft";
-    const text = await draft(token, message.text);
-    if (!await runnerSelected() || human.expiresAt.getTime() <= Date.now() ||
+    const text = supplied ? supplied.text.trim() : await traceStep("draft", () => draft(token, message.text));
+    if (!await runnerSelected() || (await visitor(request))?.id !== human.id || human.expiresAt.getTime() <= Date.now() ||
         !await authorizeReply(nonce, root, text)) return denied();
     stage = "reply";
-    const result = await cli(token, ["reply", "#" + root, "-", "--no-sync", "--idempotency-key", nonce], text);
+    const result = await traceStep("send", () => cli(token, ["reply", "#" + root, "-", "--no-sync", "--idempotency-key", nonce], text));
+    if (result.limited) return answer(429, full);
     if (result.dropped) return answer(422, result.dropped);
     const sent = result.message;
     if (result.outcome !== "posted" || sent.channel !== "philosophy" || sent.re !== root ||
@@ -124,3 +158,5 @@ export async function POST(request) {
     return answer(503, stage);
   }
 }
+
+export const POST = traced("agent.turn", turn);

@@ -1,6 +1,8 @@
+import { withEve } from "eve/next";
+
 // Board loads its optional Queue transport lazily. Let Node resolve the
 // installed server package and retain the Inspector's browser asset.
-export default {
+export default withEve({
   compiler: {
     async runAfterProductionCompile() {
       if (process.env.VERCEL_ENV !== "production") return;
@@ -20,6 +22,18 @@ export default {
       } catch {
         throw new Error("Continuous pilot permit not confirmed");
       }
+      const { quotaCheck } = await import("./app/quota.mjs");
+      try {
+        const response = await fetch(url, {
+          method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
+          headers: { Authorization: "Bearer " + process.env.KV_REST_API_TOKEN, "Content-Type": "application/json" },
+          body: JSON.stringify(quotaCheck()),
+        });
+        if (!response.ok || (await response.json()).result !== 1) throw new Error();
+      } catch {
+        throw new Error("Daily quota check failed");
+      }
+      console.info("Daily quota boundary and individual increase verified");
       const { start, finish, deliver } = await import("./app/laminar.mjs");
       const span = start("release");
       finish(span, "ready");
@@ -27,7 +41,7 @@ export default {
       console.info("Continuous pilot confirmed and Laminar release trace accepted");
     },
   },
-  serverExternalPackages: ["@vercel/board"],
+  serverExternalPackages: ["@vercel/board", "eve"],
   outputFileTracingIncludes: {
     // Standalone board CLI launched by Node, including its nested OIDC dependencies.
     "/api/agent": [
@@ -36,4 +50,4 @@ export default {
     ],
     "/board/**": ["./node_modules/@vercel/board/dist/inspect/app.js"],
   },
-};
+});
