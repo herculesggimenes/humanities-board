@@ -1,7 +1,15 @@
 import { channel } from "./fixture";
 
-// No principal approved. This list cannot be populated by a request or deployment variable.
-const readers = Object.freeze([]);
+// All matching Production workloads, including retained deployments.
+// Immutable fixture only. Never reuse for real data or publishing.
+const startsAt = 1797726678000; // Absolute UTC milliseconds. Both values require source review.
+const cutoff = 1797727578000;
+
+function fixtureOpen(now) {
+  return channel === "research-test" && Number.isSafeInteger(startsAt) &&
+    Number.isSafeInteger(cutoff) && startsAt > 0 && cutoff > startsAt &&
+    cutoff - startsAt <= 15 * 60_000 && startsAt <= now && now < cutoff;
+}
 
 export async function configuration() {
   const audience = process.env.BOARD_PUBLIC_URL;
@@ -26,7 +34,8 @@ export async function configuration() {
 }
 
 export async function authorize(request, config) {
-  if (!readers.length) return { status: 503 };
+  if (!fixtureOpen(Date.now()) ||
+      config.audience !== "https://humanities-board.vercel.app/api/board") return { status: 503 };
   const match = /^Bearer ([\w-]+\.[\w-]+\.[\w-]+)$/i.exec(request.headers.get("authorization") ?? "");
   if (!match) return { status: 401 };
 
@@ -41,25 +50,21 @@ export async function authorize(request, config) {
     if (payload.aud !== audience || typeof payload.sub !== "string" ||
         !payload.sub.trim() || Object.hasOwn(payload, "external_sub")) return { status: 403 };
 
-    const allowed = readers.some(reader =>
-      reader.issuer === payload.iss &&
-      reader.ownerId === payload.owner_id &&
-      reader.projectId === payload.project_id &&
-      reader.environment === payload.environment &&
-      reader.subject === payload.sub
-    );
-    if (!allowed) return { status: 403 };
-
-    // Only an allowlisted production deployment can have this unprofiled view.
-    // Board's display ID is shared across workloads. Never authorize by it.
+    const team = new URL(issuer).pathname.slice(1);
+    const subject = `owner:${team}:project:humanities-board:environment:production`;
     const handle = payload.project;
-    if (typeof handle !== "string" || !/^[A-Za-z0-9._-]{1,100}$/.test(handle) ||
-        !Number.isSafeInteger(payload.exp) || payload.exp * 1000 <= Date.now()) {
+    const now = Date.now();
+    if (!fixtureOpen(now)) return { status: 503 };
+    if (payload.iss !== issuer || payload.owner_id !== ownerId || payload.project_id !== projectId ||
+        payload.environment !== "production" || payload.sub !== subject || handle !== "humanities-board" ||
+        !Number.isSafeInteger(payload.exp) || payload.exp * 1000 <= now) {
       return { status: 403 };
     }
     const principal = `vercel:project:${payload.project_id}:${payload.environment}`;
     return {
       status: 200,
+      signedDeployment: typeof payload.deployment_id === "string" &&
+        /^dpl_[A-Za-z0-9]+$/.test(payload.deployment_id),
       me: {
         actor: principal,
         principal,
@@ -68,7 +73,7 @@ export async function authorize(request, config) {
         name: handle,
         avatar: null,
         profile: null,
-        expiresAt: new Date(payload.exp * 1000).toISOString(),
+        expiresAt: new Date(Math.min(payload.exp * 1000, cutoff)).toISOString(),
         can: { [channel]: ["read"] },
       },
     };
