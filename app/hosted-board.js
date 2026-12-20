@@ -126,16 +126,16 @@ async function moderate({ write, source, author, board: reader, next }) {
     : next());
 }
 
-// Same Neon endpoint and role, separate pre-initialized database. No fallback.
+// Only synthetic runs use the fixture. The restricted human pilot stays on neondb.
 function database() {
   const url = new URL(process.env.DATABASE_URL);
   if (!["postgres:", "postgresql:"].includes(url.protocol) || url.pathname !== "/neondb" ||
       !url.hostname.endsWith(".neon.tech") || (restricted && url.hostname !== process.env.BOARD_TEST_NEON_HOST) ||
       [...url.searchParams.keys()].some(k => !["sslmode", "channel_binding"].includes(k))) {
-    throw new Error("Fixture unavailable");
+    throw new Error("Board database unavailable");
   }
   url.searchParams.set("sslmode", "verify-full");
-  if (restricted) url.pathname = "/humanities_fixture";
+  if (syntheticApproved) url.pathname = "/humanities_fixture";
   return url.href;
 }
 
