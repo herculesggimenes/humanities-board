@@ -34,7 +34,7 @@ async function cli(token, args, input) {
             const failure = JSON.parse(stderr).data?.error;
             if (failure?.status === 422 && failure.code === "dropped") {
               for (const decision of ["REQUEST_CHANGES", "REJECT"]) {
-                const review = reviewResult(decision, input);
+                const review = reviewResult(decision);
                 if (review.comment === failure.message) return accept({ dropped: review });
               }
             }
@@ -76,7 +76,7 @@ async function draft(token, opening) {
 export async function POST(request) {
   const action = request.headers.get("x-board-turn");
   const denied = () => answer(403, "closed");
-  if (!agentApproved || !pilotApproved || !writable() || request.url !== origin + "/api/agent" ||
+  if ((!agentApproved && action !== "probe") || !pilotApproved || !writable() || request.url !== origin + "/api/agent" ||
       request.headers.get("origin") !== origin || request.headers.get("sec-fetch-site") !== "same-origin" ||
       request.headers.has("authorization") || (request.headers.get("content-length") ?? "0") !== "0" ||
       !["probe", "reply"].includes(action)) return denied();
@@ -119,7 +119,7 @@ export async function POST(request) {
     if (result.outcome !== "posted" || sent.channel !== "philosophy" || sent.re !== root ||
         sent.by.actor !== principal || sent.text !== text ||
         !["APPROVE", "COMMENT"].includes(sent.review?.decision)) throw new Error();
-    return answer(200, reviewResult(sent.review.decision, text));
+    return answer(200, reviewResult(sent.review.decision));
   } catch {
     return answer(503, stage);
   }

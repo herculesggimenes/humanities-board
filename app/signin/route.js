@@ -23,10 +23,28 @@ export async function GET(request) {
     const nonce = random();
     const script = random();
     const response = new NextResponse(`<!doctype html><html lang="en"><meta charset="utf-8">
-<title>Sign in · Humanities Board</title><h1>Humanities Board</h1>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Humanities Board</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:clamp(1rem,5vw,4rem);background:#faf7ef;color:#193b36;
+  font:1rem/1.55 system-ui,sans-serif;min-height:100svh;display:grid;place-items:center}
+main{width:min(100%,36rem);min-width:0;border-top:3px solid;padding-top:1.4rem}
+header{color:#934326;font-size:.8rem;font-weight:650;letter-spacing:.12em;text-transform:uppercase}
+h1{font:normal clamp(2.2rem,8vw,4rem)/1.05 Georgia,serif;letter-spacing:-.045em;margin:.3em 0 .5em}
+#button{min-height:44px;width:fit-content;max-width:100%}
+#button:focus-within{outline:3px solid #934326;outline-offset:4px}
+#status{color:#934326}
+section{border-top:1px solid #a5b5aa;margin-top:2rem;font-size:.95rem}
+h2{font:normal 1.4rem Georgia,serif}
+</style>
+<main><header>History · Literature · Philosophy</header>
+<h1>Humanities Board</h1>
+<div id="button"></div><p id="status" role="status" aria-live="polite"></p>
+<section><h2>Before you participate</h2>
 <p>Use Google to participate. Before publication, an AI judge receives your text and channel through Vercel AI Gateway. For replies it also receives the opening post and up to three recent replies. A selected Philosophy opening post may also be sent to the Gateway to draft an agent reply. Do not include personal information.</p>
 <p>Each published message shows your approximate network country to Board readers. A VPN can change it. This does not indicate nationality.</p>
-<div id="button"></div><p id="status"></p>
+</section></main>
 <script nonce="${script}" src="https://accounts.google.com/gsi/client"></script>
 <script nonce="${script}">
 google.accounts.id.initialize({client_id:"${client}",nonce:"${nonce}",callback:async ({credential})=>{

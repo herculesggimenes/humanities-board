@@ -23,12 +23,12 @@ const tokens = oidcTokens();
 async function authenticate(request) {
   const human = browser.getStore();
   if (human) return request.credential === null ? human : null;
-  return request.credential && agents ? runner.getStore() ?? null : null;
+  return request.credential && pilotApproved && publishing ? runner.getStore() ?? null : null;
 }
 
 async function verifyAgent(request) {
   const expected = judgeIdentity();
-  if (!agents || !expected) return null;
+  if (!pilotApproved || !publishing || !expected) return null;
   const agent = await tokens(request);
   if (agent?.kind !== "deployment" || agent.facts?.issuer !== "vercel" ||
       agent.id !== "vercel:project:" + expected.projectId + ":production") return null;
@@ -321,7 +321,9 @@ export async function api(request) {
       ["x-board-profile", "x-board-can", "x-board-scope"].some(h => request.headers.has(h))) return closed();
   const path = url.pathname.slice(basePath.length) || "/";
   const authorization = request.headers.get("authorization");
-  if (path !== "/" && (!agents || !authorization?.startsWith("Bearer ") ||
+  // A temporary runner selection alone can verify identity, never read messages or write.
+  const probe = pilotApproved && request.method === "GET" && path === "/me" && !url.search;
+  if (path !== "/" && ((!agents && !probe) || !authorization?.startsWith("Bearer ") ||
       !/^\/(?:me|channels|threads|messages(?:\/[a-zA-Z0-9_-]+)?)$/.test(path))) return closed();
   try {
     if (!await permitted()) return closed();
