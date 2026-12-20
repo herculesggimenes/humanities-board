@@ -1,10 +1,10 @@
 import "server-only";
 import { createHash } from "node:crypto";
-import { guarded, syntheticApproved, testHuman } from "./discussion";
+import { guarded, restricted, testHuman } from "./discussion";
 
 export const origin = "https://humanities-board.vercel.app";
 export const sessionKey = sid => "{humanities}:session:" + process.env.VERCEL_DEPLOYMENT_ID + ":" +
-  createHash("sha256").update(syntheticApproved ? testHuman + ":" + sid : sid).digest("hex");
+  createHash("sha256").update(restricted ? testHuman + ":" + sid : sid).digest("hex");
 
 export async function visitor(request) {
   const sid = request.cookies.get("__Host-board")?.value;

@@ -8,9 +8,12 @@ export const topics = {
 };
 // Mutually exclusive, reviewed builds. An absent test setting never selects live mode.
 export const releaseApproved = false;
-export const syntheticApproved = true;
-export const publishing = releaseApproved !== syntheticApproved;
+export const syntheticApproved = false;
+export const pilotApproved = true;
+export const restricted = syntheticApproved || pilotApproved;
+export const publishing = [releaseApproved, syntheticApproved, pilotApproved].filter(Boolean).length === 1;
 export const fixture = "research-test";
+export const channels = Object.freeze(syntheticApproved ? [fixture] : Object.keys(topics));
 export const testAgent = null; // Human-only fixture. No environment setting can admit an agent.
 export const testHuman = process.env.BOARD_TEST_GOOGLE_EMAIL;
 export const samples = Object.freeze({
@@ -47,7 +50,7 @@ function judgeIdentity() {
 
 // Configuration only. Rendering never acquires a judge token or probes the model.
 export function writable() {
-  if (syntheticApproved && !/^[a-z0-9.]+@gmail\.com$/.test(testHuman ?? "")) return false;
+  if (restricted && !/^[a-z0-9.]+@gmail\.com$/.test(testHuman ?? "")) return false;
   return publishing && connected() && !!judgeIdentity() &&
     /^[a-z0-9.-]+\/[a-zA-Z0-9._-]+$/.test(process.env.AI_GATEWAY_MODEL ?? "");
 }

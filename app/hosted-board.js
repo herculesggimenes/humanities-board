@@ -8,7 +8,7 @@ import { board } from "@vercel/board";
 import { postgres } from "@vercel/board/backend-postgres";
 import { vercelBlob } from "@vercel/board/backend-postgres/blob-vercel";
 import { inspector } from "@vercel/board/inspect";
-import { guarded, judged, permitted, topics, writable, publishing, syntheticApproved, fixture, samples, testAgent } from "./discussion";
+import { guarded, judged, permitted, channels, writable, publishing, restricted, pilotApproved, syntheticApproved, fixture, samples, testAgent } from "./discussion";
 
 const basePath = "/api/board";
 // Reviewed entries only: { id, kind, channel } from verified Board identity and policy.
@@ -81,7 +81,7 @@ function screened(store) {
       const { message } = result;
       if (message.deleted || message.by.actor !== actor || message.text !== input.text ||
           message.re !== (input.re ?? null) || (input.re == null && message.channel !== input.channel) ||
-          (syntheticApproved && message.channel !== fixture)) throw new Error("Conflicting post");
+          !channels.includes(message.channel)) throw new Error("Conflicting post");
       return result;
     },
   };
@@ -93,7 +93,7 @@ async function moderate({ write, source, author, board: reader, next }) {
     ? author.kind === "person" && author.id === human.id
     : writers.some(w => w.id === author.id && w.kind === author.kind && w.channel === write.channel);
   if (!allowed || !hosted || !writable() || source.kind !== "api" || author.via != null ||
-      write.kind !== "post" || (syntheticApproved ? write.channel !== fixture : !Object.hasOwn(topics, write.channel)) ||
+      write.kind !== "post" || !channels.includes(write.channel) ||
       write.attachments.length || Object.keys(write.labels).length ||
       !write.text.trim() || write.text.length > 2000 || !write.text.isWellFormed()) return;
   try {
@@ -108,6 +108,7 @@ async function moderate({ write, source, author, board: reader, next }) {
     if (syntheticApproved && ((parent !== null && parent !== samples.root) ||
         ![positive, samples.pii, samples.unrelated, samples.failure].includes(write.text))) return;
     const accepted = await judged(write.channel, parent, write.text);
+    if (pilotApproved) console.info("Board judge", write.re === null ? "root" : "reply", accepted ? "ALLOW" : "DENY");
     if (syntheticApproved) {
       const sample = Object.keys(samples).find(key => samples[key] === write.text);
       console.info("Fixture judge", human ? "human" : "agent", write.re === null ? "root" : "reply",
@@ -116,6 +117,7 @@ async function moderate({ write, source, author, board: reader, next }) {
     }
     if (accepted !== true) return;
   } catch {
+    if (pilotApproved) console.info("Board review unavailable");
     return;
   }
   // Only the server adds this per-message label, after ALLOW.
@@ -126,14 +128,14 @@ async function moderate({ write, source, author, board: reader, next }) {
 
 // Same Neon endpoint and role, separate pre-initialized database. No fallback.
 function database() {
-  if (!syntheticApproved) return process.env.DATABASE_URL;
   const url = new URL(process.env.DATABASE_URL);
   if (!["postgres:", "postgresql:"].includes(url.protocol) || url.pathname !== "/neondb" ||
-      !url.hostname.endsWith(".neon.tech") || url.hostname !== process.env.BOARD_TEST_NEON_HOST ||
+      !url.hostname.endsWith(".neon.tech") || (restricted && url.hostname !== process.env.BOARD_TEST_NEON_HOST) ||
       [...url.searchParams.keys()].some(k => !["sslmode", "channel_binding"].includes(k))) {
     throw new Error("Fixture unavailable");
   }
-  url.pathname = "/humanities_fixture";
+  url.searchParams.set("sslmode", "verify-full");
+  if (restricted) url.pathname = "/humanities_fixture";
   return url.href;
 }
 
@@ -141,13 +143,13 @@ async function noFiles() { throw new Error("Fixture files disabled"); }
 let instance;
 function service() {
   if (!instance) {
-    if (!process.env.DATABASE_URL?.trim() || (!syntheticApproved && !process.env.BLOB_STORE_ID?.trim()) ||
+    if (!process.env.DATABASE_URL?.trim() || (!restricted && !process.env.BLOB_STORE_ID?.trim()) ||
         process.env.BOARD_PUBLIC_URL !== origin + basePath) throw new Error("Board unavailable");
     const team = board({
       url: origin + basePath, basePath, authenticate,
       backend: screened(postgres({
         connectionString: database(), autoMigrate: false,
-        blob: syntheticApproved ? { get: noFiles, put: noFiles }
+        blob: restricted ? { get: noFiles, put: noFiles }
           : vercelBlob({ storeId: process.env.BLOB_STORE_ID.trim() }),
       })),
       middleware: [moderate],
@@ -168,7 +170,7 @@ export async function view(request) {
     if (!read.test(path.slice("/board".length) || "/")) return closed();
   }
   try {
-    if ((syntheticApproved && !writable()) || !await permitted()) return closed();
+    if ((restricted && !writable()) || !await permitted()) return closed();
     const human = hosted ? await visitor(request) : null;
     const proxy = path === "/board" || path.startsWith("/board/");
     if (hosted && !human) {
@@ -181,7 +183,7 @@ export async function view(request) {
     } else {
       response = await service().inspect(request);
       if (human && path === "/app.js" && response.ok) {
-        response = new Response(flagInspector(await response.text()), { headers: response.headers });
+        response = new Response(flagInspector(await response.text(), channels), { headers: response.headers });
       }
       if (human && response.headers.get("content-type")?.startsWith("text/html")) {
         // 0.87.1 opt-in shared-name prompt. /me now supplies the signed-in actor.
@@ -232,7 +234,7 @@ async function dispatch(request, path, authorization) {
   if (authorization) forwarded.set("authorization", authorization);
   // Only the internal human post can attach the server label. No label route is proxied.
   const label = request.method === "POST" && browser.getStore() ? ",label" : "";
-  forwarded.set("x-board-can", (syntheticApproved ? fixture : "*") + "=read,post" + label);
+  forwarded.set("x-board-can", channels.map(name => name + "=read,post" + label).join(";"));
   let body;
   if (request.method === "POST") {
     if (!writable() || path !== "/messages" || url.search ||
@@ -246,7 +248,7 @@ async function dispatch(request, path, authorization) {
       input.id = retryKey(input.id, browser.getStore() ?? runner.getStore());
       if (!input.id) return closed();
     }
-    if (syntheticApproved && "channel" in input && input.channel !== fixture) return closed();
+    if ("channel" in input && !channels.includes(input.channel)) return closed();
     body = JSON.stringify({ ...input, noSync: true });
     forwarded.set("content-type", "application/json");
   } else if (request.method !== "GET" || !read.test(path)) return closed();
@@ -279,7 +281,7 @@ export async function submit(request) {
 
 export async function api(request) {
   const url = new URL(request.url);
-  if (!hosted || (syntheticApproved && !writable()) || url.origin !== origin ||
+  if (!hosted || (restricted && !writable()) || url.origin !== origin ||
       ["x-board-profile", "x-board-can", "x-board-scope"].some(h => request.headers.has(h))) return closed();
   const path = url.pathname.slice(basePath.length) || "/";
   const authorization = request.headers.get("authorization");

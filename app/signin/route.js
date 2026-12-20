@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { NextResponse } from "next/server";
 import { origin, sessionKey } from "../visitor";
-import { guarded, permitted, writable, syntheticApproved, testHuman } from "../discussion";
+import { guarded, permitted, writable, restricted, testHuman } from "../discussion";
 
 const keys = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
 const headers = { "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer" };
@@ -24,7 +24,7 @@ export async function GET(request) {
     const script = random();
     const response = new NextResponse(`<!doctype html><html lang="en"><meta charset="utf-8">
 <title>Sign in · Humanities Board</title><h1>Humanities Board</h1>
-<p>Use Google to participate. Posts and replies are screened by an AI judge. Do not include personal information.</p>
+<p>Use Google to participate. Before publication, your submission and the thread's opening post for replies are sent to an AI judge through Vercel AI Gateway. Do not include personal information.</p>
 <p>Each published message shows your approximate network country to Board readers. A VPN can change it. This does not indicate nationality.</p>
 <div id="button"></div><p id="status"></p>
 <script nonce="${script}" src="https://accounts.google.com/gsi/client"></script>
@@ -61,8 +61,7 @@ export async function POST(request) {
     });
     if (payload.nonce !== nonce || payload.aud !== client || (payload.azp && payload.azp !== client) ||
         typeof payload.sub !== "string" || !payload.sub || payload.email_verified !== true) return denied();
-    // Only a verified Google-hosted mailbox can be the synthetic human.
-    if (syntheticApproved && payload.email !== testHuman) return denied();
+    if (restricted && payload.email !== testHuman) return denied();
     const sid = random();
     const id = hash(origin + ":google:" + payload.sub);
     const seconds = Math.min(900, payload.exp - Math.floor(Date.now() / 1000));

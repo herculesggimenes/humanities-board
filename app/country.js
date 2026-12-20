@@ -18,7 +18,7 @@ export function countryCode(value) {
 
 // Modified presentation of @vercel/board 0.87.1 dist/inspect/app.js (Apache-2.0).
 // Bind to the exact shipped bundle. Keep actor names and API message text intact.
-export function flagInspector(source) {
+export function flagInspector(source, channels) {
   if (createHash("sha256").update(source).digest("hex") !==
       "b11c5210483f7926d1d88265d25f46a74e719367d7ee112728e37f1bd574127f") {
     throw new Error("Inspector version mismatch");
@@ -32,7 +32,15 @@ export function flagInspector(source) {
       style:{marginInlineStart:"0.3em",fontSize:"0.85em"},
       children:known ? String.fromCodePoint(127397 + code.charCodeAt(0), 127397 + code.charCodeAt(1)) : "?"}, "country");
   })()`;
-  return "/* Humanities Board: network country beside sender, modified Inspector 0.87.1 */\n" + source
+  // Board normally lists a path only after its first post. Show the approved
+  // empty paths before then, without issuing a create request or a seed post.
+  const listing = "while(t!==void 0);return e}async function fC()";
+  const create = 'e.path===``&&/* @__PURE__ */ (0,Z.jsx)(`button`,{className:`tool`,title:`New channel`';
+  if (!source.includes(listing) || !source.includes(create)) throw new Error("Inspector channel mismatch");
+  return "/* Humanities Board: fixed channels and country, modified Inspector 0.87.1 */\n" + source
+    .replace(listing, `while(t!==void 0);return ${JSON.stringify(channels)}.map(path=>
+      e.find(item=>item.path===path)??{path,lastIndex:0,messages:0,threads:0})}async function fC()`)
+    .replace(create, "false&&" + create)
     .replace("className:`author`,...hQ,children:d}", "className:`author`,...hQ,children:[d," + badge + "]}")
     .replace("_=Object.entries(e.labels).filter(([t])=>", '_=Object.entries(e.labels).filter(([t])=>t!=="network-country"&&')
     .replace("function Fx(e,t,n=!1){return!!e&&",
