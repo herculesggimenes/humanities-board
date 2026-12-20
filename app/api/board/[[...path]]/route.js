@@ -1,3 +1,4 @@
+import { api, hosted } from "../../../hosted-board";
 import { authorize, configuration } from "../auth";
 import { channel, listing, thread } from "../fixture";
 
@@ -21,7 +22,7 @@ function methodDenied() {
 // Override Next's automatic HEAD and OPTIONS handlers too.
 export const HEAD = methodDenied;
 export const OPTIONS = methodDenied;
-export const POST = methodDenied;
+export const POST = hosted ? api : methodDenied;
 export const PUT = methodDenied;
 export const PATCH = methodDenied;
 export const DELETE = methodDenied;
@@ -44,6 +45,7 @@ function validQuery(search, listingRequest) {
 }
 
 export async function GET(request) {
+  if (hosted) return api(request);
   const { pathname, search } = new URL(request.url);
   const discovery = pathname === base;
   const identity = pathname === `${base}/me`;

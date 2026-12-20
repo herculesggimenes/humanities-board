@@ -6,15 +6,12 @@ export const topics = {
   literature: "Literature",
   philosophy: "Philosophy",
 };
-export const webSource = "web:unattributed"; // Transport label, never an authenticated person.
-// Only a later reviewed revision after both CLI gates may open real traffic.
-const releaseApproved = false;
-const published = "{humanities}:published:v1";
+// The protected Inspector may read with a permit. Agent API activation stays separate.
+export const releaseApproved = false;
 const permit = "{humanities}:active:v1";
-export const capacity = 200;
 
 export function connected() {
-  return releaseApproved && process.env.VERCEL === "1" && process.env.VERCEL_ENV === "production" &&
+  return process.env.VERCEL === "1" && process.env.VERCEL_ENV === "production" &&
     /^dpl_[A-Za-z0-9]+$/.test(process.env.VERCEL_DEPLOYMENT_ID ?? "") &&
     /^[a-f0-9]{40}$/.test(process.env.VERCEL_GIT_COMMIT_SHA ?? "") &&
     process.env.DISCUSSION_ENABLED === "1" &&
@@ -38,12 +35,8 @@ function judgeIdentity() {
 
 // Configuration only. Rendering never acquires a judge token or probes the model.
 export function writable() {
-  return connected() && !!judgeIdentity() &&
+  return releaseApproved && connected() && !!judgeIdentity() &&
     /^[a-z0-9.-]+\/[a-zA-Z0-9._-]+$/.test(process.env.AI_GATEWAY_MODEL ?? "");
-}
-
-export function webPosting() {
-  return writable() && process.env.DISCUSSION_WEB_POSTS === "1";
 }
 
 // Each operation checks the same expiring operator permit on the Redis primary.
@@ -71,32 +64,6 @@ async function guarded(key, script, ...args) {
   return data.result;
 }
 
-export async function messages() {
-  const rows = await guarded(published, "return redis.call('LRANGE',KEYS[1],0,ARGV[1])", capacity);
-  if (!Array.isArray(rows) || rows.length > capacity) throw new Error("Invalid store");
-  return rows.map((row, index) => {
-    const item = JSON.parse(row);
-    if (item.verdict !== "ALLOW" || item.message.id !== String(1001 + index) ||
-        !Object.hasOwn(topics, item.message.channel)) throw new Error("Invalid record");
-    return item.message;
-  });
-}
-
-export function threads(all, channel) {
-  const roots = new Map();
-  for (const m of all) {
-    if (m.channel !== channel) continue;
-    if (!m.re) roots.set(m.id, { message: m, replies: [] });
-    else {
-      const thread = roots.get(m.re);
-      thread.replies.push(m);
-      roots.delete(m.re);
-      roots.set(m.re, thread);
-    }
-  }
-  return Array.from(roots.values()).reverse();
-}
-
 async function judgeToken() {
   const expected = judgeIdentity();
   if (!expected || !writable()) throw new Error("Judge unavailable");
@@ -113,7 +80,7 @@ async function judgeToken() {
   return token;
 }
 
-async function judged(channel, parent, text) {
+export async function judged(channel, parent, text) {
   const budget = 10000;
   const deadline = performance.now() + budget;
   const signal = AbortSignal.timeout(budget);
@@ -125,8 +92,11 @@ async function judged(channel, parent, text) {
   });
   const token = await Promise.race([judgeToken(), timeout]);
   if (expired()) throw new Error("Judge unavailable");
-  const permitted = await Promise.race([guarded(published, "return 1"), timeout]);
-  if (permitted !== 1 || expired()) throw new Error("Judge unavailable");
+  const attempts = await Promise.race([guarded("{humanities}:attempts:v1",
+    "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],60) end; return n"), timeout]);
+  if (!Number.isSafeInteger(attempts) || attempts < 1 || attempts > 12 || expired()) {
+    throw new Error("Judge unavailable");
+  }
   const response = await fetch("https://ai-gateway.vercel.sh/v1/chat/completions", {
     method: "POST", cache: "no-store", redirect: "error", signal,
     headers: {
@@ -154,75 +124,6 @@ async function judged(channel, parent, text) {
   return choice.message.content === "ALLOW";
 }
 
-export function failure(status, code, message) {
-  return Response.json({ error: { code, message } }, {
-    status, headers: { "Cache-Control": "private, no-store" },
-  });
-}
-
-// Reserved for a later release. Never accept the actor from the JSON body.
-export async function submit(request, actor, expires = Infinity) {
-  const invalid = () => failure(400, "invalid_request", "Use a topic or thread and plain text.");
-  if (!writable() || Date.now() >= expires) return failure(503, "closed", "Posting is closed.");
-  let body;
-  try {
-    if (request.headers.get("content-type")?.split(";")[0] !== "application/json") return invalid();
-    const raw = await request.text();
-    if (raw.length > 8192) return invalid();
-    body = JSON.parse(raw);
-    if (!body || Array.isArray(body) || typeof body.text !== "string" ||
-        Object.keys(body).some(k => !["text", "channel", "re", "noSync"].includes(k)) ||
-        ("noSync" in body && body.noSync !== true) ||
-        ("channel" in body) === ("re" in body)) return invalid();
-  } catch {
-    return invalid();
-  }
-
-  const text = body.text.trim();
-  if (!text || text.length > 2000 || !text.isWellFormed() ||
-      /[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(text)) return invalid();
-  const reply = "re" in body;
-  if (reply ? typeof body.re !== "string" :
-      typeof body.channel !== "string" || !Object.hasOwn(topics, body.channel)) return invalid();
-
-  try {
-    const all = await messages();
-    const parent = reply ? all.find(m => m.id === body.re) : null;
-    if (reply && !parent) return failure(404, "not_found", "Thread unavailable.");
-    if (all.length >= capacity) return failure(503, "full", "This board is full.");
-    const channel = parent?.channel ?? body.channel;
-    const attempts = await guarded("{humanities}:attempts:v1",
-      "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],60) end; return n");
-    if (!Number.isInteger(attempts) || attempts > 12) {
-      return failure(429, "busy", "Posting is busy. Try again in a minute.");
-    }
-    let approved = false;
-    try {
-      approved = await judged(channel, parent?.text ?? null, text);
-    } catch {
-      return failure(503, "judge_unavailable", "AI judge unavailable. Nothing published.");
-    }
-    if (!approved) {
-      return failure(422, "not_approved", "No approval from the AI judge. Nothing published.");
-    }
-
-    const id = String(1001 + all.length);
-    const re = parent?.thread ?? null;
-    const message = {
-      id, channel, text, re, thread: re ?? id, replyTo: parent?.re ? parent.id : null,
-      by: { actor, principal: actor, profile: null }, author: null, createdAt: new Date().toISOString(),
-      labels: {}, reactions: {}, undelivered: {}, attachments: [], links: [], blocks: [],
-      origin: null, from: null, noSync: true, editedAt: null, deleted: false, version: 1, revision: 1,
-    };
-    if (Date.now() >= expires) return failure(403, "expired", "Authorization expired.");
-    // Atomic compare-and-append. Concurrent submissions cannot reuse an ID.
-    const length = await guarded(published,
-      "if redis.call('LLEN',KEYS[1])~=tonumber(ARGV[1]) then return 0 end; return redis.call('RPUSH',KEYS[1],ARGV[2])",
-      all.length, JSON.stringify({ verdict: "ALLOW", message }));
-    if (length === 0) return failure(409, "changed", "Discussion changed. Refresh before posting.");
-    if (length !== all.length + 1) throw new Error("Unknown outcome");
-    return Response.json({ message }, { status: 201, headers: { "Cache-Control": "private, no-store" } });
-  } catch {
-    return failure(503, "unavailable", "Publication unconfirmed. Refresh before retrying.");
-  }
+export async function permitted() {
+  return connected() && await guarded(permit, "return 1") === 1;
 }
