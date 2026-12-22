@@ -36,6 +36,10 @@ export function judgeIdentity() {
 // The original continuous pilot follows this project's protected main only.
 // The application has no route to create, renew or retarget it.
 export async function guarded(key, script, ...args) {
+  return guardedWithin(3000, key, script, ...args);
+}
+
+export async function guardedWithin(timeout, key, script, ...args) {
   if (!connected()) throw new Error("Storage unavailable");
   const target = process.env.VERCEL_DEPLOYMENT_ID + ":" + process.env.VERCEL_GIT_COMMIT_SHA;
   const guard = [
@@ -52,7 +56,7 @@ export async function guarded(key, script, ...args) {
   const keys = Array.isArray(key) ? [key[0], permit, ...key.slice(1)] : [key, permit];
   const command = ["EVAL", guard + "\n" + script, keys.length, ...keys, ...args, target];
   const response = await fetch(process.env.KV_REST_API_URL, {
-    method: "POST", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(3000),
+    method: "POST", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(timeout),
     headers: {
       Authorization: "Bearer " + process.env.KV_REST_API_TOKEN,
       "Content-Type": "application/json",

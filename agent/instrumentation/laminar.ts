@@ -1,5 +1,5 @@
 import { otelIntegration, type SpanExporter } from "eve/instrumentation/otel";
-import { deliver, field, reviewRef } from "../../app/laminar.mjs";
+import { deliver, field, joinTurn, reviewRef } from "../../app/laminar.mjs";
 
 // Reconstruct the wire object. Never serialize a ReadableSpan or provider metadata.
 type Span = {
@@ -13,7 +13,11 @@ type Span = {
   status: { code: number };
 };
 function nanos([seconds, fraction]: [number, number]) {
-  return String(BigInt(seconds) * 1_000_000_000n + BigInt(fraction));
+  if (!Number.isSafeInteger(seconds) || seconds < 0 || !Number.isInteger(fraction) ||
+      fraction < 0 || fraction >= 1_000_000_000) throw new Error();
+  const value = BigInt(seconds) * 1_000_000_000n + BigInt(fraction);
+  if (value <= 0n || value > 0xffffffffffffffffn) throw new Error();
+  return value.toString();
 }
 
 const counts = new Set([
@@ -51,12 +55,14 @@ function metadata(value: unknown) {
     span.name === "agent.step" ? "step" : null;
   // Eve sets agent.run.id to the session ID on each execution span.
   // The export policy below has already replaced it with reviewRef.
-  const traceId = span.attributes["agent.run.id"];
-  if (!operation || typeof traceId !== "string" || !/^[a-f0-9]{32}$/.test(traceId)) return null;
-  const { spanId } = span.spanContext();
-  const parentSpanId = operation === "turn" ? traceId.slice(0, 16) :
-    span.parentSpanContext?.spanId ?? span.parentSpanId;
-  if (!/^[a-f0-9]{16}$/.test(spanId) || !parentSpanId || !/^[a-f0-9]{16}$/.test(parentSpanId)) return null;
+  const ref = span.attributes["agent.run.id"];
+  if (!operation || typeof ref !== "string" || !/^[a-f0-9]{32}$/.test(ref)) return null;
+  const { traceId, spanId } = span.spanContext();
+  const parentSpanId = span.parentSpanContext?.spanId ?? span.parentSpanId;
+  if (typeof traceId !== "string" || typeof spanId !== "string" || parentSpanId === spanId ||
+      (parentSpanId !== undefined && typeof parentSpanId !== "string") ||
+      !/^(?!0+$)[a-f0-9]{32}$/.test(traceId) || !/^(?!0+$)[a-f0-9]{16}$/.test(spanId) ||
+      (parentSpanId !== undefined && !/^(?!0+$)[a-f0-9]{16}$/.test(parentSpanId))) return null;
   const model = operation === "model";
   const attributes: unknown[] = [field("lmnr.span.type", model ? "LLM" : "DEFAULT")];
   const input: Record<string, unknown> = { operation };
@@ -74,19 +80,33 @@ function metadata(value: unknown) {
     attributes.push(item);
   }
   attributes.push(field("lmnr.span.input", input), field("lmnr.span.output", output));
-  return {
+  const projected = {
     name: "eve." + operation, kind: model ? 3 : 1, traceId, spanId, parentSpanId, attributes,
     startTimeUnixNano: nanos(span.startTime), endTimeUnixNano: nanos(span.endTime),
     status: { code: span.status.code === 2 ? 2 : span.status.code === 1 ? 1 : 0 },
   };
+  if (BigInt(projected.endTimeUnixNano) < BigInt(projected.startTimeUnixNano)) throw new Error();
+  return { ref, projected };
 }
 
 const exporter: SpanExporter = {
   export(spans, done) {
     if (process.env.VERCEL_ENV !== "production") return done({ code: 0 });
-    void Promise.resolve().then(() => {
-      const execution = spans.map(metadata).filter(Boolean);
-      return execution.length === 0 || deliver(execution, 5000);
+    void Promise.resolve().then(async () => {
+      const children: unknown[] = [];
+      const jobs: Promise<boolean>[] = [];
+      for (const source of spans) {
+        try {
+          const item = metadata(source);
+          if (!item) continue;
+          if (item.projected.name === "eve.turn") jobs.push(joinTurn(item.ref, "T", item.projected));
+          else children.push(item.projected);
+        } catch {
+          console.warn("Skipped malformed eve span");
+        }
+      }
+      if (children.length) jobs.push(deliver(children));
+      return (await Promise.allSettled(jobs)).every(job => job.status === "fulfilled" && job.value);
     })
       .then(ok => done({ code: ok ? 0 : 1 }), () => {
         console.warn("Laminar span projection unavailable");
