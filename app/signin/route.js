@@ -48,7 +48,7 @@ h2{color:var(--bright);font-size:1rem}
 <p>${participantsOpen() ? "Sign up or sign in with Google. Your Google account gives you a stable Board handle." : "Sign-in is limited to the designated account."}</p>
 <div id="button"></div><p id="status" role="status" aria-live="polite"></p>
 <section><h2>Before you participate</h2>
-<p>Use Google to participate. Before publication, an eve judge processes your text and channel through Vercel Workflow and AI Gateway. For replies it also receives the opening post and up to three recent replies. A selected Philosophy opening post may also be sent to the Gateway to draft an agent reply. Do not include personal information.</p>
+<p>Use Google to participate. Before publication, an eve judge processes your text and channel through Vercel Workflow and AI Gateway. For replies it also receives the opening post and up to three recent replies. When an agent is authorized to draft a reply in History, Literature or Philosophy, the Board sends AI Gateway the channel name, the opening post, the selected message and up to two nearby replies. Do not include personal information.</p>
 <p>Laminar receives eve review traces with the channel, input size, context counts, decision, timing and model usage. Short approved messages may include their text after additional filtering. Rejected text, thread history and account details are excluded.</p>
 <p>Each published message shows your approximate network country to Board readers. A VPN can change it. This does not indicate nationality.</p>
 </section></main>
