@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { oidcTokens } from "@vercel/board/access";
 import { decodeJwt } from "jose";
-import { consumeReply, runnerSelected, selection, stillAuthorized } from "./agent-turn";
+import { consumeReply, messageId, older, page, stillAuthorized, windowScope } from "./agent-turn";
 import { origin, visitor } from "./visitor";
 import { countryCode, flagInspector } from "./country";
 import { board } from "@vercel/board";
@@ -20,6 +20,7 @@ const browser = new AsyncLocalStorage();
 const country = new AsyncLocalStorage();
 const submission = new AsyncLocalStorage();
 const runner = new AsyncLocalStorage();
+const intent = new AsyncLocalStorage();
 const tokens = oidcTokens();
 async function authenticate(request) {
   const human = browser.getStore();
@@ -48,11 +49,11 @@ async function verifyAgent(request) {
 
 // Board caches verified bearers. Check the expiring runner selection outside
 // that cache on every agent request, and again just before storage.
-async function selected(agent) {
+async function selected(agent, scope) {
   const id = agent?.facts?.claims?.deployment_id;
   if (typeof id !== "string" || !/^dpl_[A-Za-z0-9]+$/.test(id) ||
       !(agent.expiresAt.getTime() > Date.now())) return false;
-  return id === process.env.VERCEL_DEPLOYMENT_ID && await runnerSelected();
+  return id === process.env.VERCEL_DEPLOYMENT_ID && (await windowScope())?.value === scope.value;
 }
 export const hosted = publishing;
 const headers = { "Cache-Control": "private, no-store" };
@@ -69,13 +70,18 @@ function screened(store) {
       const actor = caller.identity?.actor.id;
       const human = browser.getStore();
       if (!actor || actor !== (human ?? runner.getStore())?.id) throw new Error("Closed");
+      const turn = intent.getStore();
+      if (!human && (!turn || !write || write.channel !== turn.channel || write.re !== turn.root ||
+          input.re !== turn.target || input.text !== turn.text || input.id !== retryKey(turn.id, runner.getStore()))) {
+        throw new Error("Unapproved target");
+      }
       if (write && (write.text !== input.text ||
-          (write.re === null ? input.channel !== write.channel : input.re !== write.re))) {
+          (write.re === null ? input.channel !== write.channel : input.re !== (turn?.target ?? write.re)))) {
         throw new Error("Unapproved post");
       }
       const active = human
         ? (await visitor(submission.getStore()))?.id === human.id
-        : await selected(runner.getStore()) && !!write && await stillAuthorized(write);
+        : await selected(runner.getStore(), turn.scope) && await stillAuthorized(turn);
       if (!active ||
           (human ?? runner.getStore()).expiresAt.getTime() <= Date.now()) throw new Error("Closed");
       // Without middleware approval the only possible operation is a lookup.
@@ -86,7 +92,10 @@ function screened(store) {
       const result = await save();
       const { message } = result;
       if (message.deleted || message.by.actor !== actor || message.text !== input.text ||
-          message.re !== (input.re ?? null) || (input.re == null && message.channel !== input.channel) ||
+          message.re !== (turn?.root ?? input.re ?? null) ||
+          (turn && (message.channel !== turn.channel ||
+            message.replyTo !== (turn.target === turn.root ? null : turn.target))) ||
+          (input.re == null && message.channel !== input.channel) ||
           !channels.includes(message.channel)) throw new Error("Conflicting post");
       return result;
     },
@@ -96,10 +105,11 @@ function screened(store) {
 const feedback = new AsyncLocalStorage();
 async function moderate({ write, source, author, board: reader, respond, next }) {
   const human = browser.getStore();
+  const turn = intent.getStore();
   const allowed = human
     ? author.kind === "person" && author.id === human.id
     : agents && author.kind === "deployment" && author.id === runner.getStore()?.id &&
-      write.channel === "philosophy" && write.re !== null;
+      turn && write.channel === turn.channel && write.re === turn.root && write.text === turn.text;
   if (!allowed || !hosted || !writable() || source.kind !== "api" || author.via != null ||
       write.kind !== "post" || !channels.includes(write.channel) ||
       write.attachments.length || Object.keys(write.labels).length ||
@@ -108,11 +118,19 @@ async function moderate({ write, source, author, board: reader, respond, next })
     let parent = null;
     let recentReplies = [];
     if (write.re !== null) {
-      const { message, replies } = await reader.thread(write.re, { limit: 3 });
+      const range = turn ? { after: turn.after, limit: page } : { limit: 3 };
+      const { message, replies } = await reader.thread(write.re, range);
       if (message.id !== write.re || message.channel !== write.channel ||
           message.deleted || !message.text) return;
       parent = message.text;
-      recentReplies = replies.slice(-3)
+      let context = replies;
+      if (turn && turn.target !== turn.root) {
+        const at = replies.findIndex(r => r.id === turn.target && !r.deleted &&
+          r.channel === turn.channel && r.re === turn.root && r.text);
+        if (at < 0) return;
+        context = replies.slice(0, at + 1);
+      }
+      recentReplies = context.slice(-3)
         .filter(r => !r.deleted && r.channel === write.channel && r.re === write.re && typeof r.text === "string")
         .map(r => r.text.slice(0, 2000));
     }
@@ -253,15 +271,16 @@ function retryKey(id, actor) {
 
 // The only write endpoint is Board's post/reply route. Never forward a
 // caller-supplied identity, profile, role, scope, cookie or synchronization hint.
-async function dispatch(request, path, authorization) {
+async function dispatch(request, path, authorization, scope) {
   const url = new URL(request.url);
   const target = origin + basePath + path + url.search;
   const forwarded = new Headers({ accept: request.headers.get("accept") || "application/json" });
   if (authorization) forwarded.set("authorization", authorization);
   // Only the internal human post can attach the server label. No label route is proxied.
   const label = request.method === "POST" && browser.getStore() ? ",label" : "";
+  let turn;
   forwarded.set("x-board-can", authorization
-    ? (request.method === "POST" ? "philosophy=read,post" : "philosophy=read")
+    ? scope.names.map(name => name + "=read").join(";")
     : channels.map(name => name + "=read,post" + label).join(";"));
   let body;
   let action;
@@ -273,7 +292,17 @@ async function dispatch(request, path, authorization) {
         ("channel" in input) === ("re" in input) ||
         Object.keys(input).some(k => !["id", "channel", "re", "text", "noSync"].includes(k)) ||
         ("noSync" in input && input.noSync !== true)) return closed();
-    if (authorization && !await consumeReply(input)) return closed();
+    if (authorization) {
+      if (!input.text.trim() || input.text.length > 2000 || !input.text.isWellFormed()) return closed();
+      // Board 0.87.1 converts --idempotency-key to key:<principal>:<hash>.
+      // Check that namespace, but use the claimed server nonce for storage.
+      const agent = runner.getStore();
+      if (!retryKey(input.id, agent) || !input.id.startsWith("key:" + agent.id + ":")) return closed();
+      turn = await consumeReply(scope, input);
+      if (!turn) return closed();
+      input.id = turn.id;
+      forwarded.set("x-board-can", turn.channel + "=read,post");
+    }
     if ("id" in input) {
       input.id = retryKey(input.id, browser.getStore() ?? runner.getStore());
       if (!input.id) return closed();
@@ -289,7 +318,7 @@ async function dispatch(request, path, authorization) {
   if (authorization && action) {
     const notice = {};
     return feedback.run(notice, async () => {
-      const response = await send();
+      const response = await intent.run(turn, send);
       if (response.status >= 500) return closed();
       const data = await response.json();
       // The stock client consumes message and drops other success fields.
@@ -333,27 +362,56 @@ export async function api(request) {
   const url = new URL(request.url);
   if (!hosted || (restricted && !writable()) || url.origin !== origin ||
       ["x-board-profile", "x-board-can", "x-board-scope"].some(h => request.headers.has(h))) return closed();
+  if (url.pathname !== basePath && !url.pathname.startsWith(basePath + "/")) return closed();
   const path = url.pathname.slice(basePath.length) || "/";
   const authorization = request.headers.get("authorization");
   const probe = request.method === "GET" && path === "/me" && !url.search;
-  const opening = request.method === "GET" && url.search === "?limit=1" &&
-    /^\/messages\/([1-9][0-9]{0,18})$/.exec(path);
   const reply = request.method === "POST" && path === "/messages" && !url.search;
-  if (path !== "/" && (!agents || !authorization?.startsWith("Bearer ") ||
-      !(probe || opening || reply))) return closed();
+  if (path !== "/" && (!agents || !authorization?.startsWith("Bearer "))) return closed();
   try {
     if (!await permitted()) return closed();
     if (path === "/") return await dispatch(request, path, null);
     const agent = await verifyAgent({ credential: authorization.slice(7), audience: origin + basePath });
-    if (!agent || !await selected(agent)) return closed();
-    if (opening && (await selection())?.root !== opening[1]) return closed();
-    const response = await runner.run(agent, () => dispatch(request, path, authorization));
-    if (!opening || !response.ok) return response;
-    const { message, cursor } = await response.json();
-    if (message?.id !== opening[1] || message.channel !== "philosophy" || message.re != null ||
-        message.deleted || !await selected(agent) || (await selection())?.root !== opening[1]) return closed();
-    // The runner only needs the opening, never other participants or their replies.
-    return Response.json({ message: { id: message.id, text: message.text, channel: message.channel, re: null },
-      replies: [], cursor }, { headers });
+    if (!agent) return closed();
+    const scope = await windowScope();
+    if (!scope || !await selected(agent, scope)) return closed();
+    const send = () => runner.run(agent, () => dispatch(request, path, authorization, scope));
+    if (probe || reply) return await send();
+    if (request.method !== "GET") return closed();
+    // Stock CLI checks channel existence on an empty page. Return only scoped names.
+    if (path === "/channels" && url.search === "?limit=500") {
+      return Response.json({ channels: scope.names.map(path => ({ path })), next: null }, { headers });
+    }
+    const channel = url.searchParams.get("channel");
+    const before = url.searchParams.get("before");
+    const after = url.searchParams.get("after");
+    const root = path.slice("/messages/".length);
+    const listing = path === "/threads" && scope.names.includes(channel) &&
+      (before === null || older(before)) &&
+      url.search === "?channel=" + channel + (before ? "&before=" + before : "") + "&limit=" + page;
+    const thread = path.startsWith("/messages/") && messageId(root) && messageId(after) &&
+      url.search === "?after=" + after + "&limit=" + page;
+    if (!listing && !thread) return closed();
+    const response = await send();
+    if (!response.ok) return closed();
+    const data = await response.json();
+    if (!await selected(agent, scope)) return closed();
+    // No author, country, attachments, labels, schedules or other metadata.
+    function project(m, name, parent) {
+      if (!scope.names.includes(name) || m.channel !== name || m.re !== parent || !messageId(m.id) ||
+          m.deleted || typeof m.text !== "string" || !m.text.trim() || m.text.length > 2000 ||
+          !(m.replyTo === null || (parent && messageId(m.replyTo)))) throw new Error("Invalid page");
+      return { id: m.id, channel: name, text: m.text, re: parent, replyTo: m.replyTo };
+    }
+    if (listing) {
+      if (!Array.isArray(data.threads) || data.threads.length > page ||
+          !(data.older === null || older(data.older))) return closed();
+      const threads = data.threads.map(t => ({ message: project(t.message, channel, null) }));
+      return Response.json({ threads, older: data.older }, { headers });
+    }
+    if (data.message.id !== root || !Array.isArray(data.replies) || data.replies.length > page) return closed();
+    const message = project(data.message, data.message.channel, null);
+    const replies = data.replies.map(r => project(r, message.channel, root));
+    return Response.json({ message, replies }, { headers });
   } catch { return closed(); }
 }

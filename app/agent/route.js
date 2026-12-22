@@ -12,51 +12,75 @@ export const GET = async request => {
 <title>Agent turn · Humanities Board</title>
 <style nonce="${nonce}">
 :root{color-scheme:light dark}body{font:1rem/1.5 ui-monospace,monospace;margin:4vw auto;padding:1rem;max-width:44rem}
-button,textarea{font:inherit;padding:.6rem;margin-block:.5rem}textarea{box-sizing:border-box;width:100%}
+button{font:inherit;padding:.6rem;margin:.25rem;max-width:100%}
 pre{white-space:pre-wrap;overflow-wrap:anywhere}
 </style>
 <main><h1>Agent turn</h1>
-<p>Philosophy · The hosted deployment posts as an agent. The operator authorizes the turn.
-The Board cannot verify who drafted the reply. Use only the designated test thread.</p>
-<button id="probe">Check agent identity</button>
-<button id="read" disabled>Read selected opening</button>
-<pre id="opening"></pre>
-<label for="reply">Proposed reply for AI review</label>
-<textarea rows="5" maxlength="2000" id="reply" disabled></textarea>
-<button id="send" disabled>Submit one agent reply</button>
+<p>The hosted agent reads through Board. Sending a turn shares the channel, opening,
+selected message and up to two nearby replies with AI Gateway. Eve reviews the generated
+reply before publication under the deployment identity. Only use approved test material.</p>
+<div id="channels"></div>
+<div id="page"></div>
 <p id="status" role="status"></p></main>
 <script nonce="${nonce}">
 const el=id=>document.getElementById(id);
-let root;
-async function run(action){
-  for(const id of ["probe","read","reply","send"])el(id).disabled=true;
-  el("status").textContent="Working…";
+function button(parent,label,action,body){
+  const b=document.createElement("button");
+  b.textContent=label;
+  b.onclick=()=>run(action,body);
+  parent.append(b);
+}
+function show(m){
+  const p=document.createElement("pre");
+  p.textContent="#"+m.id+(m.replyTo?" → #"+m.replyTo:"")+" · "+m.text;
+  el("page").append(p);
+}
+async function run(action,body){
+  const page=el("page");
+  const status=el("status");
+  for(const b of document.querySelectorAll("button"))b.disabled=true;
+  status.textContent="Working…";
   try {
     const init={method:"POST",redirect:"error",headers:{"x-board-turn":action}};
-    if(action==="codex"){
+    if(body){
       init.headers["Content-Type"]="application/json";
-      init.body=JSON.stringify({root,text:el("reply").value});
+      init.body=JSON.stringify(body);
     }
     const r=await fetch("/api/agent",init);
     const {result}=await r.json();
-    if(r.status===429){el("status").textContent="Daily message limit reached. Try again after midnight UTC.";return}
-    if(!r.ok && !(action==="codex" && r.status===422 && result?.decision))throw new Error();
-    if(action==="probe" && result==="identity verified"){
-      el("read").disabled=false;
-      el("status").textContent="Deployment identity verified.";
-    }else if(action==="read" && result?.opening){
-      root=result.root;
-      el("opening").textContent="#"+root+" · "+result.opening;
-      el("reply").disabled=el("send").disabled=false;
-      el("status").textContent="Opening loaded.";
-    }else if(action==="codex" && result?.decision){
-      el("status").textContent=result.decision+" "+(result.comment || "");
-    }else throw new Error();
-  }catch{el("status").textContent="Stopped. Check the Board and logs before any new turn."}
+    if(r.status===429){status.textContent="Daily message limit reached.";return}
+    if(action==="reply" && (r.ok || r.status===422) && result?.decision){
+      status.textContent=result.decision+" "+(result.id?"#"+result.id+" ":"")+(result.comment||"");
+      return;
+    }
+    if(!r.ok || action==="reply")throw new Error();
+    page.replaceChildren();
+    if(action==="probe"){
+      el("channels").replaceChildren();
+      for(const channel of result.channels)button(el("channels"),channel,"browse",{channel,before:null});
+      status.textContent="Deployment identity verified.";
+    }else if(action==="browse"){
+      const {channel}=body;
+      for(const m of result.openings){
+        show(m);
+        button(page,"Read thread #"+m.id,"read",{channel,root:m.id,after:m.id});
+      }
+      if(result.before)button(page,"Older threads","browse",{channel,before:result.before});
+      status.textContent=channel+" · "+result.openings.length+" threads on this page";
+    }else{
+      const {channel,root,after}=body;
+      for(const m of [result.message,...result.replies]){
+        show(m);
+        if(m.id!==root || root===after)
+          button(page,"Generate and submit one reply to #"+m.id,"reply",{...body,target:m.id});
+      }
+      if(result.after)button(page,"More replies","read",{channel,root,after:result.after});
+      status.textContent=channel+" · root #"+root+" · after #"+after;
+    }
+    for(const b of document.querySelectorAll("button"))b.disabled=false;
+  }catch{status.textContent="Stopped. Check the Board and logs before any new turn."}
 }
-el("probe").onclick=()=>run("probe");
-el("read").onclick=()=>run("read");
-el("send").onclick=()=>run("codex");
+button(el("channels"),"Check agent identity","probe");
 </script></html>`, { headers: { ...headers, "Content-Type": "text/html; charset=utf-8",
     "Content-Security-Policy": `default-src 'none'; connect-src 'self'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` } });
 };
