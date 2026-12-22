@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { NextResponse } from "next/server";
-import { origin, sessionKey } from "../visitor";
-import { guarded, permitted, writable, restricted, testHuman } from "../discussion";
+import { origin, participantsOpen, sessionKey } from "../visitor";
+import { guarded, permitted, writable, testHuman } from "../discussion";
 
 const keys = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
 const headers = { "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer" };
@@ -45,6 +45,7 @@ h2{color:var(--bright);font-size:1rem}
 </style>
 <main><header>History · Literature · Philosophy</header>
 <h1>Humanities Board</h1>
+<p>${participantsOpen() ? "Sign up or sign in with Google. Your Google account gives you a stable Board handle." : "Sign-in is limited to the designated account."}</p>
 <div id="button"></div><p id="status" role="status" aria-live="polite"></p>
 <section><h2>Before you participate</h2>
 <p>Use Google to participate. Before publication, an eve judge processes your text and channel through Vercel Workflow and AI Gateway. For replies it also receives the opening post and up to three recent replies. A selected Philosophy opening post may also be sent to the Gateway to draft an agent reply. Do not include personal information.</p>
@@ -61,7 +62,7 @@ google.accounts.id.initialize({client_id:"${client}",nonce:"${nonce}",callback:a
   } catch {}
   document.getElementById("status").textContent="Sign-in failed.";
 }});
-google.accounts.id.renderButton(document.getElementById("button"),{type:"standard"});
+google.accounts.id.renderButton(document.getElementById("button"),{type:"standard",text:"continue_with"});
 </script></html>`, { headers: { ...headers, "Content-Type": "text/html; charset=utf-8",
       "Referrer-Policy": "strict-origin",
       "Cross-Origin-Opener-Policy": "same-origin-allow-popups",
@@ -84,9 +85,12 @@ async function login(request) {
       algorithms: ["RS256"], issuer: ["accounts.google.com", "https://accounts.google.com"],
       audience: client, maxTokenAge: "5m", requiredClaims: ["exp", "sub", "nonce"],
     });
-    if (payload.nonce !== nonce || payload.aud !== client || (payload.azp && payload.azp !== client) ||
+    if (payload.nonce !== nonce || payload.aud !== client || (payload.azp !== undefined && payload.azp !== client) ||
         typeof payload.sub !== "string" || !payload.sub || payload.email_verified !== true) return denied();
-    if (restricted && payload.email !== testHuman) return denied();
+    if (!/^[a-z0-9.]+@gmail\.com$/.test(testHuman ?? "") ||
+        typeof payload.email !== "string" || !payload.email) return denied();
+    const role = payload.email === testHuman ? "operator" : "participant";
+    if (role === "participant" && !participantsOpen()) return denied();
     const sid = random();
     const id = hash(origin + ":google:" + payload.sub);
     const seconds = Math.min(900, payload.exp - Math.floor(Date.now() / 1000));
@@ -94,9 +98,14 @@ async function login(request) {
     const fresh = await guarded("{humanities}:login:" + hash(nonce),
       "if redis.call('SET',KEYS[1],'1','NX','EX',600) then return 1 else return 0 end");
     if (fresh !== 1) return denied();
-    const saved = await guarded(sessionKey(sid),
-      "local ms = ARGV[2]*1000; if ttl > 0 then ms = math.min(ms,ttl) end; redis.call('SET',KEYS[1],ARGV[1],'PX',ms); return 1",
-      id, seconds);
+    // Rotate on account switches. guarded inserts the permit at KEYS[2].
+    const previous = request.cookies.get("__Host-board")?.value;
+    const sessions = [sessionKey(sid)];
+    if (/^[a-f0-9]{64}$/.test(previous ?? "")) sessions.push(sessionKey(previous));
+    const saved = await guarded(sessions,
+      "local ms = ARGV[2]*1000; if ttl > 0 then ms = math.min(ms,ttl) end; " +
+      "if KEYS[3] then redis.call('DEL',KEYS[3]) end; redis.call('SET',KEYS[1],ARGV[1],'PX',ms); return 1",
+      role + ":" + id, seconds);
     if (saved !== 1) return denied();
     const response = new NextResponse(null, { status: 204, headers });
     response.cookies.set("__Host-login", "", { ...cookie, maxAge: 0 });

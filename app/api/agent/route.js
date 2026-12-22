@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { decodeJwt } from "jose";
 import { judgeToken, pilotApproved, writable } from "../../discussion";
-import { origin, visitor } from "../../visitor";
+import { origin, operator } from "../../visitor";
 import { authorizeReply, claimRoot, runnerSelected, selection } from "../../agent-turn";
 import { full } from "../../quota.mjs";
 import { reviewResult } from "../../../policy/judge";
@@ -104,7 +104,7 @@ async function turn(request) {
       (action === "codex" && request.headers.get("content-type") !== "application/json")) return denied();
   let stage = "session";
   try {
-    const human = await visitor(request);
+    const human = await operator(request);
     if (!human || !await runnerSelected()) return denied();
     const supplied = await readTurn(request, action);
     if (action === "codex" && (!supplied || Object.keys(supplied).length !== 2 ||
@@ -134,14 +134,14 @@ async function turn(request) {
     const { message } = await cli(token, ["read", "#" + root, "--limit", "1"]);
     if (message.id !== root || message.channel !== "philosophy" || message.re != null ||
         message.deleted || typeof message.text !== "string" || !message.text.trim() ||
-        message.text.length > 2000 || !await runnerSelected() || (await visitor(request))?.id !== human.id || human.expiresAt.getTime() <= Date.now()) return denied();
+        message.text.length > 2000 || !await runnerSelected() || (await operator(request))?.id !== human.id || human.expiresAt.getTime() <= Date.now()) return denied();
     if (action === "read") return answer(200, { root, opening: message.text });
     stage = "claim";
     const nonce = randomUUID();
     if (!await claimRoot(selected, nonce)) return denied();
     stage = "draft";
     const text = supplied ? supplied.text.trim() : await draft(token, message.text);
-    if (!await runnerSelected() || (await visitor(request))?.id !== human.id || human.expiresAt.getTime() <= Date.now() ||
+    if (!await runnerSelected() || (await operator(request))?.id !== human.id || human.expiresAt.getTime() <= Date.now() ||
         !await authorizeReply(nonce, root, text)) return denied();
     stage = "reply";
     const result = await cli(token, ["reply", "#" + root, "-", "--no-sync", "--idempotency-key", nonce], text);

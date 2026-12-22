@@ -1,11 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { visitor, origin } from "../visitor";
+import { operator, origin } from "../visitor";
 import { pilotApproved, writable } from "../discussion";
 
 export const GET = async request => {
   const headers = { "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer" };
   if (request.url !== origin + "/agent" || !pilotApproved || !writable() ||
-      !await visitor(request).catch(() => null)) return new Response(null, { status: 403, headers });
+      !await operator(request).catch(() => null)) return new Response(null, { status: 403, headers });
   const nonce = randomBytes(24).toString("hex");
   return new Response(`<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
